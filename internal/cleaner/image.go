@@ -6,11 +6,13 @@ import (
 	"fmt"
 	"log/slog"
 	"slices"
-	"strings"
 	"time"
 
+	"github.com/containerd/errdefs"
+	"github.com/distribution/reference"
 	"github.com/docker/docker/api/types/container"
 	"github.com/docker/docker/api/types/image"
+	"github.com/docker/docker/api/types/mount"
 )
 
 type imageReport struct {
@@ -20,36 +22,31 @@ type imageReport struct {
 type imageDiscovery struct {
 	total      int
 	used       int
-	candidates []image.Summary
+	candidates []string
 }
 
-func (c *Cleaner) cleanImages(ctx context.Context) (imageReport, error) {
-	discovery, err := c.discoverUnusedImages(ctx)
-	if err != nil {
-		// Failed discovery breaks the continuity of unused-image observations.
-		clear(c.firstSeenUnusedAt)
-		return imageReport{}, err
-	}
-
+func (c *Cleaner) cleanImages(ctx context.Context, discovery imageDiscovery) (imageReport, error) {
 	c.resetNonCandidates(discovery.candidates)
 
 	now := c.now()
 	deferred := 0
 	deleted := 0
 	deleteErrors := make([]error, 0)
-	for _, candidate := range discovery.candidates {
-		if !c.gracePeriodElapsed(candidate.ID, now) {
+	for _, imageID := range discovery.candidates {
+		if !c.gracePeriodElapsed(imageID, now) {
 			deferred++
 			continue
 		}
 
-		wasDeleted, removeErr := c.removeImage(ctx, candidate.ID)
+		wasDeleted, removeErr := c.removeImage(ctx, imageID)
 		if removeErr != nil {
 			deleteErrors = append(deleteErrors, removeErr)
 		}
 		if wasDeleted {
 			deleted++
-			delete(c.firstSeenUnusedAt, candidate.ID)
+		}
+		if wasDeleted || errdefs.IsNotFound(removeErr) || errdefs.IsConflict(removeErr) {
+			delete(c.firstSeenUnusedAt, imageID)
 		}
 	}
 
@@ -67,10 +64,25 @@ func (c *Cleaner) cleanImages(ctx context.Context) (imageReport, error) {
 	return imageReport{deleted: deleted}, errors.Join(deleteErrors...)
 }
 
-func (c *Cleaner) discoverUnusedImages(ctx context.Context) (imageDiscovery, error) {
+func (c *Cleaner) listContainersForImageCleanup(ctx context.Context) ([]container.Summary, error) {
 	containers, err := c.docker.ContainerList(ctx, container.ListOptions{All: true})
 	if err != nil {
-		return imageDiscovery{}, fmt.Errorf("list containers for image cleanup: %w", err)
+		return nil, fmt.Errorf("list containers for image cleanup: %w", err)
+	}
+	return containers, nil
+}
+
+func (c *Cleaner) discoverUnusedImages(
+	ctx context.Context,
+	beforePrune []container.Summary,
+	pruned []string,
+) (imageDiscovery, error) {
+	if err := checkPrunedContainers(beforePrune, pruned); err != nil {
+		return imageDiscovery{}, err
+	}
+	afterPrune, err := c.listContainersForImageCleanup(ctx)
+	if err != nil {
+		return imageDiscovery{}, err
 	}
 
 	images, err := c.docker.ImageList(ctx, image.ListOptions{All: true})
@@ -78,41 +90,32 @@ func (c *Cleaner) discoverUnusedImages(ctx context.Context) (imageDiscovery, err
 		return imageDiscovery{}, fmt.Errorf("list images for cleanup: %w", err)
 	}
 
-	usedImageIDs := make(map[string]struct{}, len(containers))
-	for _, existingContainer := range containers {
-		if existingContainer.ImageID != "" {
-			usedImageIDs[existingContainer.ImageID] = struct{}{}
-		}
-	}
-
+	localIDs := make(map[string]struct{}, len(images))
 	parentImageIDs := make(map[string]struct{}, len(images))
 	for _, localImage := range images {
+		if localImage.ID != "" {
+			localIDs[localImage.ID] = struct{}{}
+		}
 		if localImage.ParentID != "" {
 			parentImageIDs[localImage.ParentID] = struct{}{}
 		}
 	}
 
-	candidates := make([]image.Summary, 0, len(images))
-	seenImageIDs := make(map[string]struct{}, len(images))
-	for _, localImage := range images {
-		if localImage.ID == "" {
-			continue
-		}
-		if _, seen := seenImageIDs[localImage.ID]; seen {
-			continue
-		}
-		seenImageIDs[localImage.ID] = struct{}{}
-		if _, used := usedImageIDs[localImage.ID]; used {
-			continue
-		}
-		if _, hasChild := parentImageIDs[localImage.ID]; hasChild {
-			continue
-		}
-		candidates = append(candidates, localImage)
+	usedImageIDs, err := containerImageIDs(slices.Concat(beforePrune, afterPrune), localIDs)
+	if err != nil {
+		return imageDiscovery{}, err
 	}
-	slices.SortFunc(candidates, func(left, right image.Summary) int {
-		return strings.Compare(left.ID, right.ID)
-	})
+	candidates := make([]string, 0, len(localIDs))
+	for id := range localIDs {
+		if _, used := usedImageIDs[id]; used {
+			continue
+		}
+		if _, hasChild := parentImageIDs[id]; hasChild {
+			continue
+		}
+		candidates = append(candidates, id)
+	}
+	slices.Sort(candidates)
 
 	return imageDiscovery{
 		total:      len(images),
@@ -121,10 +124,63 @@ func (c *Cleaner) discoverUnusedImages(ctx context.Context) (imageDiscovery, err
 	}, nil
 }
 
-func (c *Cleaner) resetNonCandidates(candidates []image.Summary) {
+func checkPrunedContainers(beforePrune []container.Summary, pruned []string) error {
+	if len(pruned) == 0 {
+		return nil
+	}
+	listed := make(map[string]struct{}, len(beforePrune))
+	for _, ctr := range beforePrune {
+		listed[ctr.ID] = struct{}{}
+	}
+	for _, id := range pruned {
+		if _, ok := listed[id]; !ok {
+			return fmt.Errorf("container %q was pruned before its image references were observed", id)
+		}
+	}
+	return nil
+}
+
+func containerImageIDs(containers []container.Summary, localIDs map[string]struct{}) (map[string]struct{}, error) {
+	used := make(map[string]struct{}, len(containers))
+	for _, ctr := range containers {
+		if ctr.ImageID != "" {
+			used[ctr.ImageID] = struct{}{}
+		}
+		for _, point := range ctr.Mounts {
+			if point.Type != mount.TypeImage {
+				continue
+			}
+			id, ok := resolveMountImageID(point.Name, localIDs)
+			if !ok {
+				return nil, fmt.Errorf("cannot identify local image for mount %q at %q in container %q",
+					point.Name, point.Destination, ctr.ID)
+			}
+			used[id] = struct{}{}
+		}
+	}
+	return used, nil
+}
+
+func resolveMountImageID(name string, localIDs map[string]struct{}) (string, bool) {
+	// Docker exposes the original reference in Name and a host path in Source.
+	// A tag can move, and a repository manifest digest can differ from the local image ID.
+	ref, err := reference.ParseAnyReference(name)
+	if err != nil {
+		return "", false
+	}
+	digested, ok := ref.(reference.Digested)
+	if !ok {
+		return "", false
+	}
+	id := digested.Digest().String()
+	_, listed := localIDs[id]
+	return id, listed
+}
+
+func (c *Cleaner) resetNonCandidates(candidates []string) {
 	candidateIDs := make(map[string]struct{}, len(candidates))
-	for _, candidate := range candidates {
-		candidateIDs[candidate.ID] = struct{}{}
+	for _, imageID := range candidates {
+		candidateIDs[imageID] = struct{}{}
 	}
 	for imageID := range c.firstSeenUnusedAt {
 		if _, candidate := candidateIDs[imageID]; !candidate {

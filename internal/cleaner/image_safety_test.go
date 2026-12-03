@@ -4,11 +4,13 @@ import (
 	"context"
 	"errors"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/docker/docker/api/types/container"
 	"github.com/docker/docker/api/types/image"
+	"github.com/docker/docker/api/types/mount"
 	"github.com/docker/docker/errdefs"
 )
 
@@ -52,6 +54,12 @@ func TestImageCleanupRestartsGraceAfterDiscoveryError(t *testing.T) {
 			},
 		},
 		{
+			name: "container list fails after prune",
+			configure: func(docker *fakeDockerClient, err error) {
+				docker.afterContainerPrune = func() { docker.containerListErr = err }
+			},
+		},
+		{
 			name: "image list fails after observing use",
 			configure: func(docker *fakeDockerClient, err error) {
 				docker.containers = []container.Summary{{ImageID: imageOneID, State: container.StateRunning}}
@@ -81,6 +89,7 @@ func TestImageCleanupRestartsGraceAfterDiscoveryError(t *testing.T) {
 			// Successful discovery must start a full new grace period.
 			now = start.Add(24 * time.Hour)
 			docker.containers = nil
+			docker.afterContainerPrune = nil
 			docker.containerListErr = nil
 			docker.imageListErr = nil
 			assertImagesDeleted(t, cleaner, 0)
@@ -90,6 +99,156 @@ func TestImageCleanupRestartsGraceAfterDiscoveryError(t *testing.T) {
 				t.Fatal("image removed before the restarted grace period elapsed")
 			}
 			now = start.Add(48 * time.Hour)
+			assertImagesDeleted(t, cleaner, 1)
+		})
+	}
+}
+
+func TestImageCleanupRestartsGraceAfterPruningLastContainer(t *testing.T) {
+	start := time.Now()
+	now := start
+	docker := dockerWithUnusedImage()
+	cleaner := New(4*time.Hour, 24*time.Hour, docker)
+	cleaner.now = func() time.Time { return now }
+	assertImagesDeleted(t, cleaner, 0)
+
+	now = start.Add(24 * time.Hour)
+	docker.containers = []container.Summary{{ID: "job", State: container.StateExited, ImageID: imageOneID}}
+	docker.containerPruneReport.ContainersDeleted = []string{"job"}
+	report, err := cleaner.Clean(context.Background())
+	if err != nil || report.ContainersDeleted != 1 || len(docker.containers) != 0 {
+		t.Fatalf("pruning last container: report = %+v, remaining = %v, error = %v", report, docker.containers, err)
+	}
+	if len(docker.imageRemoveCalls) != 0 {
+		t.Fatalf("removed image in the same pass as its last container: %v", docker.imageRemoveCalls)
+	}
+
+	now = start.Add(28 * time.Hour)
+	assertImagesDeleted(t, cleaner, 0)
+	now = start.Add(48 * time.Hour)
+	assertImagesDeleted(t, cleaner, 0)
+	now = start.Add(52 * time.Hour)
+	assertImagesDeleted(t, cleaner, 1)
+}
+
+func TestImageCleanupRestartsOnlyAffectedGraceAfterRemovalError(t *testing.T) {
+	for _, removeErr := range []error{
+		errdefs.NotFound(errors.New("image disappeared")),
+		errdefs.Conflict(errors.New("container started")),
+	} {
+		t.Run(removeErr.Error(), func(t *testing.T) {
+			start := time.Now()
+			now := start
+			docker := dockerWithUnusedImage()
+			cleaner := New(4*time.Hour, 24*time.Hour, docker)
+			cleaner.now = func() time.Time { return now }
+			assertImagesDeleted(t, cleaner, 0)
+
+			now = start.Add(4 * time.Hour)
+			docker.images = append(docker.images, image.Summary{ID: imageTwoID})
+			docker.imageRemoveResponses[imageTwoID] = []image.DeleteResponse{{Deleted: imageTwoID}}
+			assertImagesDeleted(t, cleaner, 0)
+
+			now = start.Add(24 * time.Hour)
+			delete(docker.imageRemoveResponses, imageOneID)
+			docker.imageRemoveErrors = map[string]error{imageOneID: removeErr}
+			report, err := cleaner.Clean(context.Background())
+			if !errors.Is(err, removeErr) || report.ImagesDeleted != 0 {
+				t.Fatalf("failed removal: report = %+v, error = %v", report, err)
+			}
+
+			now = start.Add(28 * time.Hour)
+			docker.imageRemoveErrors = nil
+			docker.imageRemoveResponses[imageOneID] = []image.DeleteResponse{{Deleted: imageOneID}}
+			assertImagesDeleted(t, cleaner, 1)
+			assertRemovedReferences(t, docker, []string{imageOneID, imageTwoID})
+
+			docker.images = docker.images[:1]
+			now = start.Add(48 * time.Hour)
+			assertImagesDeleted(t, cleaner, 0)
+			now = start.Add(52 * time.Hour)
+			assertImagesDeleted(t, cleaner, 1)
+		})
+	}
+}
+
+func TestImageCleanupSkipsImagesWhenPruneReportsAnUnseenContainer(t *testing.T) {
+	now := time.Now()
+	docker := dockerWithUnusedImage()
+	cleaner := New(time.Hour, 24*time.Hour, docker)
+	cleaner.now = func() time.Time { return now }
+	assertImagesDeleted(t, cleaner, 0)
+
+	now = now.Add(24 * time.Hour)
+	docker.containerPruneReport.ContainersDeleted = []string{"short-lived-job"}
+	report, err := cleaner.Clean(context.Background())
+	if err == nil || !strings.Contains(err.Error(), "short-lived-job") {
+		t.Fatalf("expected an error identifying the unseen container, got %v", err)
+	}
+	if report.ContainersDeleted != 1 || len(docker.imageRemoveCalls) != 0 {
+		t.Fatalf("pruned unseen container: report = %+v, image removal calls = %v", report, docker.imageRemoveCalls)
+	}
+	now = now.Add(time.Hour)
+	assertImagesDeleted(t, cleaner, 0)
+	now = now.Add(24 * time.Hour)
+	assertImagesDeleted(t, cleaner, 1)
+}
+
+const mountedImageID = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
+func TestImageCleanupProtectsImageMountedDuringContainerPrune(t *testing.T) {
+	for _, source := range []string{
+		mountedImageID,
+		strings.TrimPrefix(mountedImageID, "sha256:"),
+		"example/assets:v1@" + mountedImageID,
+	} {
+		t.Run(source, func(t *testing.T) {
+			docker := dockerWithUnusedImage()
+			docker.images = append(docker.images, image.Summary{ID: mountedImageID}, image.Summary{ID: imageTwoID})
+			docker.afterContainerPrune = func() {
+				docker.containers = []container.Summary{{
+					ID: "app", ImageID: imageTwoID, State: container.StateRunning,
+					Mounts: []container.MountPoint{
+						{Type: mount.TypeImage, Name: source, Source: "/var/lib/docker/rootfs/assets", Destination: "/assets"},
+						{Type: mount.TypeVolume, Name: "app-data"},
+					},
+				}}
+			}
+			assertImagesDeleted(t, New(time.Hour, 0, docker), 1)
+			assertRemovedReferences(t, docker, []string{imageOneID})
+		})
+	}
+}
+
+func TestImageCleanupRestartsGraceAfterUnresolvedMount(t *testing.T) {
+	for _, source := range []string{"", "example/app:old", "example/assets@" + mountedImageID} {
+		t.Run(source, func(t *testing.T) {
+			start := time.Now()
+			now := start
+			docker := dockerWithUnusedImage()
+			// A tag can move, and a repository manifest digest can differ from the mounted local image ID.
+			docker.images[0].RepoDigests = []string{"example/assets@" + mountedImageID}
+			cleaner := New(4*time.Hour, 24*time.Hour, docker)
+			cleaner.now = func() time.Time { return now }
+			assertImagesDeleted(t, cleaner, 0)
+
+			now = start.Add(24 * time.Hour)
+			docker.containers = []container.Summary{{
+				ID: "job", ImageID: imageTwoID, State: container.StateExited,
+				Mounts: []container.MountPoint{{Type: mount.TypeImage, Name: source, Destination: "/assets"}},
+			}}
+			docker.containerPruneReport.ContainersDeleted = []string{"job"}
+			report, err := cleaner.Clean(context.Background())
+			if err == nil || !strings.Contains(err.Error(), "job") || !strings.Contains(err.Error(), "/assets") {
+				t.Fatalf("expected an error identifying the unresolved mount, got %v", err)
+			}
+			if report.ContainersDeleted != 1 || len(docker.imageRemoveCalls) != 0 {
+				t.Fatalf("unresolved mount: report = %+v, image removal calls = %v", report, docker.imageRemoveCalls)
+			}
+
+			now = start.Add(28 * time.Hour)
+			assertImagesDeleted(t, cleaner, 0)
+			now = start.Add(52 * time.Hour)
 			assertImagesDeleted(t, cleaner, 1)
 		})
 	}

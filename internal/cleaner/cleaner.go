@@ -57,16 +57,24 @@ func New(interval, imageUnusedGracePeriod time.Duration, docker dockerClient) *C
 
 // Clean removes unused containers first and images second.
 func (c *Cleaner) Clean(ctx context.Context) (Report, error) {
-	var report Report
-
+	beforePrune, discoveryErr := c.listContainersForImageCleanup(ctx)
 	containers, containerErr := c.cleanContainers(ctx)
-	report.ContainersDeleted = containers.deleted
-	report.ContainersReclaimedBytes = containers.reclaimedBytes
+	report := Report{
+		ContainersDeleted:        len(containers.ContainersDeleted),
+		ContainersReclaimedBytes: containers.SpaceReclaimed,
+	}
 
-	images, imageErr := c.cleanImages(ctx)
+	var discovery imageDiscovery
+	if discoveryErr == nil {
+		discovery, discoveryErr = c.discoverUnusedImages(ctx, beforePrune, containers.ContainersDeleted)
+	}
+	if discoveryErr != nil {
+		clear(c.firstSeenUnusedAt)
+		return report, errors.Join(containerErr, discoveryErr)
+	}
+
+	images, imageErr := c.cleanImages(ctx, discovery)
 	report.ImagesDeleted = images.deleted
-	report.ImagesReclaimedBytes = 0
-
 	return report, errors.Join(containerErr, imageErr)
 }
 

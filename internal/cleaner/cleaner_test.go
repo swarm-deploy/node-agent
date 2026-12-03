@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -25,7 +26,8 @@ func TestCleanerClean(t *testing.T) {
 			ContainersDeleted: []string{"container-1", "container-2"},
 			SpaceReclaimed:    1024,
 		},
-		images: []image.Summary{{ID: imageOneID, RepoTags: []string{"example/app:old"}}},
+		containers: []container.Summary{{ID: "container-1", ImageID: imageTwoID}, {ID: "container-2", ImageID: imageTwoID}},
+		images:     []image.Summary{{ID: imageOneID, RepoTags: []string{"example/app:old"}}},
 		imageRemoveResponses: map[string][]image.DeleteResponse{
 			imageOneID: {{Deleted: imageOneID}, {Deleted: "sha256:parent-layer"}},
 		},
@@ -46,6 +48,7 @@ func TestCleanerClean(t *testing.T) {
 		t.Fatalf("Clean() report = %#v, want %#v", report, wantReport)
 	}
 	wantCalls := []string{
+		"containers-list",
 		"containers-prune",
 		"containers-list",
 		"images-list",
@@ -89,6 +92,7 @@ func TestCleanerReturnsImageDiscoveryErrorAndContainerReport(t *testing.T) {
 			ContainersDeleted: []string{"container-1"},
 			SpaceReclaimed:    8192,
 		},
+		containers:   []container.Summary{{ID: "container-1", ImageID: imageOneID}},
 		imageListErr: imageErr,
 	}
 
@@ -526,6 +530,7 @@ type fakeDockerClient struct {
 	containerPruneReport  container.PruneReport
 	containerPruneErr     error
 	containerPruneFilters filters.Args
+	afterContainerPrune   func()
 	containers            []container.Summary
 	containerListErr      error
 	containerListOptions  container.ListOptions
@@ -546,7 +551,17 @@ func (c *fakeDockerClient) ContainersPrune(
 	defer c.mu.Unlock()
 	c.calls = append(c.calls, "containers-prune")
 	c.containerPruneFilters = pruneFilters
-	return c.containerPruneReport, c.containerPruneErr
+	report := c.containerPruneReport
+	if c.containerPruneErr == nil {
+		c.containers = slices.DeleteFunc(c.containers, func(ctr container.Summary) bool {
+			return slices.Contains(report.ContainersDeleted, ctr.ID)
+		})
+		c.containerPruneReport = container.PruneReport{}
+		if c.afterContainerPrune != nil {
+			c.afterContainerPrune()
+		}
+	}
+	return report, c.containerPruneErr
 }
 
 func (c *fakeDockerClient) ContainerList(
@@ -557,7 +572,7 @@ func (c *fakeDockerClient) ContainerList(
 	defer c.mu.Unlock()
 	c.calls = append(c.calls, "containers-list")
 	c.containerListOptions = options
-	return c.containers, c.containerListErr
+	return slices.Clone(c.containers), c.containerListErr
 }
 
 func (c *fakeDockerClient) ImageList(
