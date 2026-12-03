@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/docker/docker/api/types"
 	"github.com/docker/docker/api/types/container"
 	"github.com/docker/docker/api/types/filters"
 	"github.com/docker/docker/api/types/image"
@@ -50,6 +51,7 @@ func TestCleanerClean(t *testing.T) {
 	wantCalls := []string{
 		"containers-list",
 		"containers-prune",
+		"server-version",
 		"containers-list",
 		"images-list",
 		"image-remove:" + imageOneID,
@@ -79,6 +81,7 @@ func TestCleanerSkipsImagesAndRestartsGraceAfterContainerPruneError(t *testing.T
 
 	now = start.Add(24 * time.Hour)
 	docker.containerPruneErr = containerErr
+	docker.calls = nil
 	report, err := cleaner.Clean(context.Background())
 	if !errors.Is(err, containerErr) {
 		t.Fatalf("Clean() error = %v, want container error", err)
@@ -91,6 +94,9 @@ func TestCleanerSkipsImagesAndRestartsGraceAfterContainerPruneError(t *testing.T
 	}
 	if len(cleaner.firstSeenUnusedAt) != 0 {
 		t.Fatalf("tracked images = %v, want none", cleaner.firstSeenUnusedAt)
+	}
+	if !reflect.DeepEqual(docker.calls, []string{"containers-list", "containers-prune"}) {
+		t.Fatalf("cleanup calls = %v, want only container list and prune", docker.calls)
 	}
 
 	docker.containerPruneErr = nil
@@ -541,6 +547,9 @@ type imageRemoveCall struct {
 type fakeDockerClient struct {
 	mu sync.Mutex
 
+	serverAPIVersion *string
+	serverVersionErr error
+
 	containerPruneReport  container.PruneReport
 	containerPruneErr     error
 	containerPruneFilters filters.Args
@@ -555,6 +564,17 @@ type fakeDockerClient struct {
 	imageRemoveErrors     map[string]error
 	imageRemoveCalls      []imageRemoveCall
 	calls                 []string
+}
+
+func (c *fakeDockerClient) ServerVersion(_ context.Context) (types.Version, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.calls = append(c.calls, "server-version")
+	apiVersion := "1.47"
+	if c.serverAPIVersion != nil {
+		apiVersion = *c.serverAPIVersion
+	}
+	return types.Version{APIVersion: apiVersion}, c.serverVersionErr
 }
 
 func (c *fakeDockerClient) ContainersPrune(

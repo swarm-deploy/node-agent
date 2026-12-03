@@ -7,6 +7,22 @@ Node Agent for Docker Swarm nodes.
 - Clean unused containers and images on a schedule (configure with `NODE_AGENT_CLEANER_INTERVAL`, default `4h`; set to `0` to disable)
 - Collect volume usage metrics
 
+Image cleanup is enabled only when the daemon reports a maximum API version
+from `1.25` through `1.47`. On Docker Engine 28 and later (API `1.48` and later),
+Node Agent skips all image cleanup, clears its image timers, and reports an
+error. Container cleanup continues normally.
+
+This restriction prevents a race with `type=image` mounts: Docker can accept
+removal by immutable ID even when a container created after discovery mounts
+that image. `Force=false` and additional container snapshots do not prevent
+this race. The restriction applies even when no image mounts are currently
+listed. Newer API versions are not automatically trusted; image cleanup can
+be enabled for them only after daemon-side protection has been verified.
+
+Node Agent checks the server's reported API version on every cleanup pass.
+Pinning the client's API version does not bypass this check. A failed version
+lookup or an unrecognized version also skips image cleanup and clears timers.
+
 Image cleanup starts a timer when Node Agent first observes an unused image.
 Removal becomes eligible after `NODE_AGENT_CLEANER_IMAGE_UNUSED_GRACE_PERIOD`
 (default `24h`). Set it to `0` to allow removal on the first observation.
@@ -15,10 +31,10 @@ timer. The timers are kept in memory and reset on restart.
 
 Node Agent lists all containers before and after pruning stopped containers.
 An image referenced in either snapshot starts a fresh grace period when it is
-next observed unused. This includes images mounted with `type=image`. To
-identify a mounted image, the original mount reference must contain a full
-digest matching a local image ID. A mutable tag can point to a different
-image by the time cleanup runs.
+next observed unused. As a defensive check, any `type=image` mount returned in
+a snapshot must supply a full digest matching a local image ID; mutable tags
+cannot reliably identify the mounted image. This snapshot check does not lift
+the daemon API restriction above.
 
 If pruning stopped containers fails, a mount cannot be identified, a container
 was pruned before its references were observed, or a container or image listing

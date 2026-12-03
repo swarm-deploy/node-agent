@@ -6,12 +6,14 @@ import (
 	"log/slog"
 	"time"
 
+	"github.com/docker/docker/api/types"
 	"github.com/docker/docker/api/types/container"
 	"github.com/docker/docker/api/types/filters"
 	"github.com/docker/docker/api/types/image"
 )
 
 type dockerClient interface {
+	ServerVersion(context.Context) (types.Version, error)
 	ContainersPrune(context.Context, filters.Args) (container.PruneReport, error)
 	ContainerList(context.Context, container.ListOptions) ([]container.Summary, error)
 	ImageList(context.Context, image.ListOptions) ([]image.Summary, error)
@@ -69,6 +71,10 @@ func (c *Cleaner) Clean(ctx context.Context) (Report, error) {
 		// snapshots, so unused-image continuity can no longer be trusted.
 		clear(c.firstSeenUnusedAt)
 		return report, errors.Join(containerErr, discoveryErr)
+	}
+	if err := c.checkImageCleanupSupport(ctx); err != nil {
+		clear(c.firstSeenUnusedAt)
+		return report, err
 	}
 
 	discovery, discoveryErr := c.discoverUnusedImages(ctx, beforePrune, containers.ContainersDeleted)
