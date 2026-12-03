@@ -13,7 +13,9 @@ import (
 
 type dockerClient interface {
 	ContainersPrune(context.Context, filters.Args) (container.PruneReport, error)
-	ImagesPrune(context.Context, filters.Args) (image.PruneReport, error)
+	ContainerList(context.Context, container.ListOptions) ([]container.Summary, error)
+	ImageList(context.Context, image.ListOptions) ([]image.Summary, error)
+	ImageRemove(context.Context, string, image.RemoveOptions) ([]image.DeleteResponse, error)
 }
 
 type ticker interface {
@@ -31,16 +33,22 @@ func (t timeTicker) Chan() <-chan time.Time {
 
 // Cleaner removes unused Docker containers and images.
 type Cleaner struct {
-	docker    dockerClient
-	interval  time.Duration
-	newTicker func(time.Duration) ticker
+	docker                 dockerClient
+	interval               time.Duration
+	imageUnusedGracePeriod time.Duration
+	firstSeenUnusedAt      map[string]time.Time
+	now                    func() time.Time
+	newTicker              func(time.Duration) ticker
 }
 
 // New creates a Docker cleaner that runs at the provided interval.
-func New(interval time.Duration, docker dockerClient) *Cleaner {
+func New(interval, imageUnusedGracePeriod time.Duration, docker dockerClient) *Cleaner {
 	return &Cleaner{
-		docker:   docker,
-		interval: interval,
+		docker:                 docker,
+		interval:               interval,
+		imageUnusedGracePeriod: imageUnusedGracePeriod,
+		firstSeenUnusedAt:      map[string]time.Time{},
+		now:                    time.Now,
 		newTicker: func(interval time.Duration) ticker {
 			return timeTicker{Ticker: time.NewTicker(interval)}
 		},
@@ -57,7 +65,7 @@ func (c *Cleaner) Clean(ctx context.Context) (Report, error) {
 
 	images, imageErr := c.cleanImages(ctx)
 	report.ImagesDeleted = images.deleted
-	report.ImagesReclaimedBytes = images.reclaimedBytes
+	report.ImagesReclaimedBytes = 0
 
 	return report, errors.Join(containerErr, imageErr)
 }
