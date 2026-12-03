@@ -20,10 +20,10 @@ identify a mounted image, the original mount reference must contain a full
 digest matching a local image ID. A mutable tag can point to a different
 image by the time cleanup runs.
 
-If a mount cannot be identified, a container was pruned before its references
-were observed, or a container or image listing fails, Node Agent skips image
-removal for that run and clears all timers. Container use that begins and ends
-between snapshots can go unobserved.
+If pruning stopped containers fails, a mount cannot be identified, a container
+was pruned before its references were observed, or a container or image listing
+fails, Node Agent skips image removal for that run and clears all timers.
+Container use that begins and ends between snapshots can go unobserved.
 
 Each removal request uses the immutable image ID with force and parent pruning
 disabled. Docker can reject removal of an image with multiple tags. Node Agent

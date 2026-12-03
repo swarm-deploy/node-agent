@@ -63,19 +63,23 @@ func (c *Cleaner) Clean(ctx context.Context) (Report, error) {
 		ContainersDeleted:        len(containers.ContainersDeleted),
 		ContainersReclaimedBytes: containers.SpaceReclaimed,
 	}
-
-	var discovery imageDiscovery
-	if discoveryErr == nil {
-		discovery, discoveryErr = c.discoverUnusedImages(ctx, beforePrune, containers.ContainersDeleted)
-	}
-	if discoveryErr != nil {
+	if containerErr != nil || discoveryErr != nil {
+		// Docker can prune some containers before returning an error without a
+		// partial report. Their image references are then absent from both
+		// snapshots, so unused-image continuity can no longer be trusted.
 		clear(c.firstSeenUnusedAt)
 		return report, errors.Join(containerErr, discoveryErr)
 	}
 
+	discovery, discoveryErr := c.discoverUnusedImages(ctx, beforePrune, containers.ContainersDeleted)
+	if discoveryErr != nil {
+		clear(c.firstSeenUnusedAt)
+		return report, discoveryErr
+	}
+
 	images, imageErr := c.cleanImages(ctx, discovery)
 	report.ImagesDeleted = images.deleted
-	return report, errors.Join(containerErr, imageErr)
+	return report, imageErr
 }
 
 // Run starts scheduled cleanup and blocks until the context is canceled.

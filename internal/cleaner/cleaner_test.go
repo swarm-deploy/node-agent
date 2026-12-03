@@ -68,21 +68,35 @@ func TestCleanerClean(t *testing.T) {
 	}
 }
 
-func TestCleanerContinuesImagesAfterContainerPruneError(t *testing.T) {
+func TestCleanerSkipsImagesAndRestartsGraceAfterContainerPruneError(t *testing.T) {
+	start := time.Date(2026, time.December, 4, 0, 0, 0, 0, time.UTC)
+	now := start
 	containerErr := errors.New("container prune failed")
 	docker := dockerWithUnusedImage()
-	docker.containerPruneErr = containerErr
+	cleaner := New(time.Hour, 24*time.Hour, docker)
+	cleaner.now = func() time.Time { return now }
+	assertImagesDeleted(t, cleaner, 0)
 
-	report, err := New(time.Hour, 0, docker).Clean(context.Background())
+	now = start.Add(24 * time.Hour)
+	docker.containerPruneErr = containerErr
+	report, err := cleaner.Clean(context.Background())
 	if !errors.Is(err, containerErr) {
 		t.Fatalf("Clean() error = %v, want container error", err)
 	}
-	if report.ImagesDeleted != 1 {
-		t.Fatalf("Clean() ImagesDeleted = %d, want 1", report.ImagesDeleted)
+	if report.ImagesDeleted != 0 {
+		t.Fatalf("Clean() ImagesDeleted = %d, want 0", report.ImagesDeleted)
 	}
-	if len(docker.imageRemoveCalls) != 1 {
-		t.Fatalf("ImageRemove() calls = %d, want 1", len(docker.imageRemoveCalls))
+	if len(docker.imageRemoveCalls) != 0 {
+		t.Fatalf("ImageRemove() calls = %d, want 0", len(docker.imageRemoveCalls))
 	}
+	if len(cleaner.firstSeenUnusedAt) != 0 {
+		t.Fatalf("tracked images = %v, want none", cleaner.firstSeenUnusedAt)
+	}
+
+	docker.containerPruneErr = nil
+	assertImagesDeleted(t, cleaner, 0)
+	now = start.Add(48 * time.Hour)
+	assertImagesDeleted(t, cleaner, 1)
 }
 
 func TestCleanerReturnsImageDiscoveryErrorAndContainerReport(t *testing.T) {
