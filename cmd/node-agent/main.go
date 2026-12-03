@@ -55,17 +55,20 @@ func main() {
 	}
 
 	if cfg.Cleaner.Interval > 0 {
-		clean, cerr := cleaner.New(cfg.Cleaner, dockerClient)
-		if cerr != nil {
-			slog.Error("failed to create cleaner", slog.Any("err", err))
+		cleanupMetrics := metrics.NewCleanupCollector(metricsNamespace)
+		registerErr := prometheus.Register(cleanupMetrics)
+		if registerErr != nil {
+			slog.Error("failed to register cleaner metrics", slog.Any("err", registerErr))
 			closeDockerClient(dockerClient)
 			os.Exit(1)
 		}
 
+		clean := cleaner.New(cfg.Cleaner.Interval, dockerClient)
+
 		entrypoints = append(entrypoints, entrypoint.Entrypoint{
 			Name: "cleaner",
 			Run: func(ctx context.Context) error {
-				clean.Run(ctx)
+				clean.Run(ctx, cleanupMetrics.Record)
 				return nil
 			},
 		})
