@@ -27,7 +27,7 @@ func TestCleanerClean(t *testing.T) {
 		},
 		images: []image.Summary{{ID: imageOneID, RepoTags: []string{"example/app:old"}}},
 		imageRemoveResponses: map[string][]image.DeleteResponse{
-			"example/app:old": {{Deleted: imageOneID}, {Deleted: "sha256:parent-layer"}},
+			imageOneID: {{Deleted: imageOneID}, {Deleted: "sha256:parent-layer"}},
 		},
 	}
 
@@ -49,7 +49,7 @@ func TestCleanerClean(t *testing.T) {
 		"containers-prune",
 		"containers-list",
 		"images-list",
-		"image-remove:example/app:old",
+		"image-remove:" + imageOneID,
 	}
 	if !reflect.DeepEqual(docker.calls, wantCalls) {
 		t.Fatalf("cleanup calls = %v, want %v", docker.calls, wantCalls)
@@ -233,44 +233,28 @@ func TestImageCleanupDefersParentUntilChildIsGone(t *testing.T) {
 			{ID: imageTwoID, ParentID: imageOneID, RepoTags: []string{"example/child:old"}},
 		},
 		imageRemoveResponses: map[string][]image.DeleteResponse{
-			"example/parent:old": {{Deleted: imageOneID}},
-			"example/child:old":  {{Deleted: imageTwoID}},
+			imageOneID: {{Deleted: imageOneID}},
+			imageTwoID: {{Deleted: imageTwoID}},
 		},
 	}
 	cleaner := New(time.Hour, 0, docker)
 
 	assertImagesDeleted(t, cleaner, 1)
-	assertRemovedReferences(t, docker, []string{"example/child:old"})
+	assertRemovedReferences(t, docker, []string{imageTwoID})
 
 	docker.images = []image.Summary{{ID: imageOneID, RepoTags: []string{"example/parent:old"}}}
 	assertImagesDeleted(t, cleaner, 1)
-	assertRemovedReferences(t, docker, []string{"example/child:old", "example/parent:old"})
+	assertRemovedReferences(t, docker, []string{imageTwoID, imageOneID})
 }
 
-func TestImageCleanupUsesSafeReferencesAndOptions(t *testing.T) {
+func TestImageCleanupUsesImmutableIDAndSafeOptions(t *testing.T) {
 	tests := []struct {
-		name       string
-		image      image.Summary
-		responses  map[string][]image.DeleteResponse
-		references []string
+		name  string
+		image image.Summary
 	}{
 		{
-			name:       "one tag",
-			image:      image.Summary{ID: imageOneID, RepoTags: []string{"example/app:old"}},
-			responses:  map[string][]image.DeleteResponse{"example/app:old": {{Deleted: imageOneID}}},
-			references: []string{"example/app:old"},
-		},
-		{
-			name: "multiple tags",
-			image: image.Summary{
-				ID:       imageOneID,
-				RepoTags: []string{"example/app:old", "example/app:legacy"},
-			},
-			responses: map[string][]image.DeleteResponse{
-				"example/app:old":    {{Untagged: "example/app:old"}},
-				"example/app:legacy": {{Untagged: "example/app:legacy"}, {Deleted: imageOneID}},
-			},
-			references: []string{"example/app:old", "example/app:legacy"},
+			name:  "one tag",
+			image: image.Summary{ID: imageOneID, RepoTags: []string{"example/app:old"}},
 		},
 		{
 			name: "digest only",
@@ -279,10 +263,6 @@ func TestImageCleanupUsesSafeReferencesAndOptions(t *testing.T) {
 				RepoTags:    []string{"", "<none>:<none>"},
 				RepoDigests: []string{"example/app@sha256:manifest"},
 			},
-			responses: map[string][]image.DeleteResponse{
-				"example/app@sha256:manifest": {{Deleted: imageOneID}},
-			},
-			references: []string{"example/app@sha256:manifest"},
 		},
 		{
 			name: "fully untagged",
@@ -291,19 +271,19 @@ func TestImageCleanupUsesSafeReferencesAndOptions(t *testing.T) {
 				RepoTags:    []string{"<none>:<none>"},
 				RepoDigests: []string{"<none>@<none>"},
 			},
-			responses:  map[string][]image.DeleteResponse{imageOneID: {{Deleted: imageOneID}}},
-			references: []string{imageOneID},
 		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			docker := &fakeDockerClient{
-				images:               []image.Summary{tt.image},
-				imageRemoveResponses: tt.responses,
+				images: []image.Summary{tt.image},
+				imageRemoveResponses: map[string][]image.DeleteResponse{
+					imageOneID: {{Deleted: imageOneID}},
+				},
 			}
 
 			assertImagesDeleted(t, New(time.Hour, 0, docker), 1)
-			assertRemovedReferences(t, docker, tt.references)
+			assertRemovedReferences(t, docker, []string{imageOneID})
 			for _, call := range docker.imageRemoveCalls {
 				if call.options.Force {
 					t.Fatal("ImageRemove() Force = true, want false")
@@ -360,8 +340,8 @@ func TestImageCleanupContinuesAndJoinsRemovalErrors(t *testing.T) {
 			{ID: imageTwoID, RepoTags: []string{"example/two:old"}},
 		},
 		imageRemoveErrors: map[string]error{
-			"example/one:old": firstErr,
-			"example/two:old": secondErr,
+			imageOneID: firstErr,
+			imageTwoID: secondErr,
 		},
 	}
 	cleaner := New(time.Hour, 0, docker)
@@ -373,12 +353,12 @@ func TestImageCleanupContinuesAndJoinsRemovalErrors(t *testing.T) {
 	if report.ImagesDeleted != 0 {
 		t.Fatalf("ImagesDeleted = %d, want 0", report.ImagesDeleted)
 	}
-	assertRemovedReferences(t, docker, []string{"example/one:old", "example/two:old"})
+	assertRemovedReferences(t, docker, []string{imageOneID, imageTwoID})
 	if len(cleaner.firstSeenUnusedAt) != 2 {
 		t.Fatalf("tracked images = %v, want both failed candidates", cleaner.firstSeenUnusedAt)
 	}
-	if !strings.Contains(err.Error(), imageOneID) || !strings.Contains(err.Error(), "example/one:old") {
-		t.Fatalf("error %q does not identify image and reference", err)
+	if !strings.Contains(err.Error(), imageOneID) || !strings.Contains(err.Error(), imageTwoID) {
+		t.Fatalf("error %q does not identify both images", err)
 	}
 }
 
@@ -408,7 +388,7 @@ func TestImageCleanupCountsOnlyCandidateDeletionOnce(t *testing.T) {
 			docker := &fakeDockerClient{
 				images: []image.Summary{{ID: imageOneID, RepoTags: []string{"example/app:old"}}},
 				imageRemoveResponses: map[string][]image.DeleteResponse{
-					"example/app:old": tt.response,
+					imageOneID: tt.response,
 				},
 			}
 
@@ -530,7 +510,7 @@ func dockerWithUnusedImage() *fakeDockerClient {
 	return &fakeDockerClient{
 		images: []image.Summary{{ID: imageOneID, RepoTags: []string{"example/app:old"}}},
 		imageRemoveResponses: map[string][]image.DeleteResponse{
-			"example/app:old": {{Deleted: imageOneID}},
+			imageOneID: {{Deleted: imageOneID}},
 		},
 	}
 }

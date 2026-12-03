@@ -26,6 +26,8 @@ type imageDiscovery struct {
 func (c *Cleaner) cleanImages(ctx context.Context) (imageReport, error) {
 	discovery, err := c.discoverUnusedImages(ctx)
 	if err != nil {
+		// Failed discovery breaks the continuity of unused-image observations.
+		clear(c.firstSeenUnusedAt)
 		return imageReport{}, err
 	}
 
@@ -41,8 +43,10 @@ func (c *Cleaner) cleanImages(ctx context.Context) (imageReport, error) {
 			continue
 		}
 
-		wasDeleted, removeErrors := c.removeImage(ctx, candidate)
-		deleteErrors = append(deleteErrors, removeErrors...)
+		wasDeleted, removeErr := c.removeImage(ctx, candidate.ID)
+		if removeErr != nil {
+			deleteErrors = append(deleteErrors, removeErr)
+		}
 		if wasDeleted {
 			deleted++
 			delete(c.firstSeenUnusedAt, candidate.ID)
@@ -138,71 +142,24 @@ func (c *Cleaner) gracePeriodElapsed(imageID string, now time.Time) bool {
 	return now.Sub(firstSeen) >= c.imageUnusedGracePeriod
 }
 
-func (c *Cleaner) removeImage(ctx context.Context, candidate image.Summary) (bool, []error) {
-	deleted := false
-	removeErrors := make([]error, 0)
-	for _, imageReference := range imageReferences(candidate) {
-		response, err := c.docker.ImageRemove(ctx, imageReference, image.RemoveOptions{
-			Force:         false,
-			PruneChildren: false,
-		})
-		if err != nil {
-			removeErr := fmt.Errorf(
-				"remove image %q using reference %q: %w",
-				candidate.ID,
-				imageReference,
-				err,
-			)
-			removeErrors = append(removeErrors, removeErr)
-			slog.ErrorContext(
-				ctx,
-				"[image-cleaner] failed to remove image reference",
-				slog.String("image_id", candidate.ID),
-				slog.String("reference", imageReference),
-				slog.Any("err", err),
-			)
-		}
-		if responseDeletesImage(response, candidate.ID) {
-			deleted = true
-		}
+func (c *Cleaner) removeImage(ctx context.Context, imageID string) (bool, error) {
+	// Tags can move after discovery. Never fall back to a tag or force deletion
+	// when Docker rejects an ID because it still has multiple references.
+	response, err := c.docker.ImageRemove(ctx, imageID, image.RemoveOptions{
+		Force:         false,
+		PruneChildren: false,
+	})
+	if err != nil {
+		slog.ErrorContext(
+			ctx,
+			"[image-cleaner] failed to remove image",
+			slog.String("image_id", imageID),
+			slog.Any("err", err),
+		)
+		err = fmt.Errorf("remove image %q: %w", imageID, err)
 	}
 
-	return deleted, removeErrors
-}
-
-func imageReferences(candidate image.Summary) []string {
-	if tags := usableReferences(candidate.RepoTags, isUsableTag); len(tags) > 0 {
-		return tags
-	}
-	if digests := usableReferences(candidate.RepoDigests, isUsableDigest); len(digests) > 0 {
-		return digests
-	}
-	return []string{candidate.ID}
-}
-
-func usableReferences(references []string, usable func(string) bool) []string {
-	result := make([]string, 0, len(references))
-	seen := make(map[string]struct{}, len(references))
-	for _, imageReference := range references {
-		if !usable(imageReference) {
-			continue
-		}
-		if _, duplicate := seen[imageReference]; duplicate {
-			continue
-		}
-		seen[imageReference] = struct{}{}
-		result = append(result, imageReference)
-	}
-	return result
-}
-
-func isUsableTag(imageReference string) bool {
-	return strings.TrimSpace(imageReference) != "" && imageReference != "<none>:<none>"
-}
-
-func isUsableDigest(imageReference string) bool {
-	trimmed := strings.TrimSpace(imageReference)
-	return trimmed != "" && strings.Contains(trimmed, "@") && !strings.Contains(trimmed, "<none>")
+	return responseDeletesImage(response, imageID), err
 }
 
 func responseDeletesImage(response []image.DeleteResponse, imageID string) bool {
