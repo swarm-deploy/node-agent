@@ -4,7 +4,7 @@ Node Agent for Docker Swarm nodes.
 
 ## Features
 
-- Clean old containers and images (disable by env `NODE_AGENT_CLEANER_INTERVAL=0`)
+- Clean unused containers and images on a schedule (configure with `NODE_AGENT_CLEANER_INTERVAL`, default `4h`; set to `0` to disable)
 - Collect volume usage metrics
 
 Docker API connection settings are read from standard Docker environment variables

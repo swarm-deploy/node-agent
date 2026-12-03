@@ -2,49 +2,85 @@ package cleaner
 
 import (
 	"context"
-	"fmt"
+	"errors"
 	"log/slog"
 	"time"
 
-	dcleaner "github.com/artarts36/docker-cleanup/pkg/cleaner"
-	"github.com/docker/docker/client"
-	"github.com/prometheus/client_golang/prometheus"
-	"github.com/swarm-deploy/node-agent/internal/config"
+	"github.com/docker/docker/api/types/container"
+	"github.com/docker/docker/api/types/filters"
+	"github.com/docker/docker/api/types/image"
 )
 
-type Cleaner struct {
-	cfg     config.Cleaner
-	cleaner dcleaner.Cleaner
+type dockerClient interface {
+	ContainersPrune(context.Context, filters.Args) (container.PruneReport, error)
+	ImagesPrune(context.Context, filters.Args) (image.PruneReport, error)
 }
 
-func New(cfg config.Cleaner, dockerClient *client.Client) (*Cleaner, error) {
-	metricsCollector := dcleaner.NewPrometheusMetricsCollector("swarm_deploy_node_agent")
+type ticker interface {
+	Chan() <-chan time.Time
+	Stop()
+}
 
-	cleaner := dcleaner.New(dockerClient, dcleaner.Opts{
-		Containers:       true,
-		Images:           true,
-		MetricsCollector: metricsCollector,
-	})
+type timeTicker struct {
+	*time.Ticker
+}
 
-	if err := prometheus.Register(metricsCollector); err != nil {
-		return nil, fmt.Errorf("register metrics: %w", err)
+func (t timeTicker) Chan() <-chan time.Time {
+	return t.C
+}
+
+// Cleaner removes unused Docker containers and images.
+type Cleaner struct {
+	docker    dockerClient
+	interval  time.Duration
+	newTicker func(time.Duration) ticker
+}
+
+// New creates a Docker cleaner that runs at the provided interval.
+func New(interval time.Duration, docker dockerClient) *Cleaner {
+	return &Cleaner{
+		docker:   docker,
+		interval: interval,
+		newTicker: func(interval time.Duration) ticker {
+			return timeTicker{Ticker: time.NewTicker(interval)}
+		},
+	}
+}
+
+// Clean removes unused containers first and images second.
+func (c *Cleaner) Clean(ctx context.Context) (Report, error) {
+	var report Report
+
+	containers, containerErr := c.cleanContainers(ctx)
+	report.ContainersDeleted = containers.deleted
+	report.ContainersReclaimedBytes = containers.reclaimedBytes
+
+	images, imageErr := c.cleanImages(ctx)
+	report.ImagesDeleted = images.deleted
+	report.ImagesReclaimedBytes = images.reclaimedBytes
+
+	return report, errors.Join(containerErr, imageErr)
+}
+
+// Run starts scheduled cleanup and blocks until the context is canceled.
+func (c *Cleaner) Run(ctx context.Context, record func(Report)) {
+	if c.interval <= 0 {
+		return
 	}
 
-	return &Cleaner{
-		cfg:     cfg,
-		cleaner: cleaner,
-	}, nil
-}
-
-func (c *Cleaner) Run(ctx context.Context) {
-	t := time.NewTicker(c.cfg.Interval)
+	t := c.newTicker(c.interval)
+	defer t.Stop()
 
 	for {
 		select {
 		case <-ctx.Done():
 			slog.InfoContext(ctx, "[cleaner] stopped")
-		case <-t.C:
-			err := c.cleaner.Clean(ctx)
+			return
+		case <-t.Chan():
+			report, err := c.Clean(ctx)
+			if record != nil {
+				record(report)
+			}
 			if err != nil {
 				slog.ErrorContext(ctx, "[cleaner] failed to clean", slog.Any("err", err))
 			}
