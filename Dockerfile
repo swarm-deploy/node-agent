@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1
 
-FROM golang:1.26.2-alpine AS builder
+FROM golang:1.27.4-alpine AS builder
 
 WORKDIR /src
 
@@ -12,13 +12,17 @@ COPY . .
 
 ARG TARGETOS=linux
 ARG TARGETARCH=amd64
+ARG APP_VERSION=dev
 
 RUN --mount=type=cache,target=/go/pkg/mod \
     --mount=type=cache,target=/root/.cache/go-build \
     CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} \
-    go build -trimpath -ldflags="-s -w" -o /out/node-agent ./cmd/node-agent
+    go build -trimpath -ldflags="-s -w -X main.version=${APP_VERSION}" -o /out/node-agent ./cmd/node-agent
 
 FROM alpine:3.21.7
+
+ARG APP_VERSION=dev
+ARG BUILD_TIME
 
 RUN apk add --no-cache ca-certificates tzdata
 

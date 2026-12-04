@@ -6,6 +6,7 @@ Node Agent for Docker Swarm nodes.
 
 - Clean unused containers and images on a schedule (configure with `NODE_AGENT_CLEANER_INTERVAL`, default `4h`; set to `0` to disable)
 - Collect volume usage metrics
+- Persist important Docker events locally and deliver them to Node Journal
 
 Image cleanup is enabled only when the daemon reports a maximum API version
 from `1.25` through `1.47`. On Docker Engine 28 and later (API `1.48` and later),
@@ -49,6 +50,40 @@ leaves those tags in place and continues with the other candidates. A `404` or
 Docker API connection settings are read from standard Docker environment variables
 (e.g. `DOCKER_HOST`, `DOCKER_TLS_VERIFY`, `DOCKER_CERT_PATH`).
 
+## Node Journal
+
+Set `NODE_AGENT_JOURNAL_ENDPOINT` to enable Docker event collection and delivery
+to [Node Journal](https://github.com/swarm-deploy/node-journal). An empty endpoint
+keeps the integration disabled. The current Node Journal API has no TLS or
+authentication, so the endpoint must be reachable only through a trusted internal
+network.
+
+Node Agent stores normalized events in a local bbolt spool before sending them.
+The spool contains the producer UUID, contiguous sequence, Docker event cursor,
+and all events awaiting a durable acknowledgement. Mount the spool path from
+persistent node-local storage: deleting it starts a new producer history and
+removes any events that have not yet been delivered.
+
+| Environment variable | Default | Description |
+| --- | --- | --- |
+| `NODE_AGENT_JOURNAL_ENDPOINT` | empty | Node Journal gRPC endpoint; empty disables collection |
+| `NODE_AGENT_JOURNAL_SPOOL_PATH` | `/data/journal-spool.db` | Persistent local spool file |
+| `NODE_AGENT_JOURNAL_MAX_SPOOL_BYTES` | `268435456` | Maximum serialized bytes awaiting acknowledgement |
+| `NODE_AGENT_JOURNAL_BATCH_SIZE` | `100` | Events per request, from 1 through 500 |
+| `NODE_AGENT_JOURNAL_HEARTBEAT_INTERVAL` | `30s` | Producer heartbeat interval while idle |
+| `NODE_AGENT_JOURNAL_REQUEST_TIMEOUT` | `10s` | Timeout for one gRPC request |
+
+The collector journals selected container lifecycle and health events, network
+and volume lifecycle events, selected image events, and daemon reloads. It never
+forwards raw Docker event payloads, arbitrary labels, or exec commands. Standard
+Swarm labels are used only to populate stack, service, and task fields.
+
+Collection resumes from the durable Docker cursor after a restart or stream
+failure. Docker retains a bounded event history; when a catch-up reaches the
+known 256-event history limit, Node Agent records `collector/gap_detected`. If
+the local spool reaches its configured limit, collection pauses until delivery
+frees space and records `collector/spool_overflow` before resuming.
+
 ## Run
 
 ```yaml
@@ -57,11 +92,20 @@ services:
     image: swarmdeployorg/node-agent:0.1.0
     environment:
       DOCKER_HOST: "unix:///var/run/docker.sock"
+      NODE_AGENT_JOURNAL_ENDPOINT: "node-journal:9090"
+      NODE_AGENT_JOURNAL_SPOOL_PATH: "/data/journal-spool.db"
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock:ro
+      - /var/lib/swarm-deploy/node-agent:/data
     restart: unless-stopped
     deploy:
       mode: global
       labels:
         - prometheus.port=9000
+    networks:
+      - node-journal
+
+networks:
+  node-journal:
+    external: true
 ```

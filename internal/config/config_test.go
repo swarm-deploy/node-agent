@@ -20,6 +20,37 @@ func TestLoadCleanerDefaults(t *testing.T) {
 			cfg.Cleaner.ImageUnusedGracePeriod,
 		)
 	}
+	if cfg.Journal.Endpoint != "" || cfg.Journal.SpoolPath != "/data/journal-spool.db" {
+		t.Fatalf("Journal defaults = %+v, want disabled endpoint and default spool path", cfg.Journal)
+	}
+}
+
+func TestLoadJournal(t *testing.T) {
+	t.Setenv("NODE_AGENT_JOURNAL_ENDPOINT", "node-journal:9090")
+	t.Setenv("NODE_AGENT_JOURNAL_BATCH_SIZE", "25")
+
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	if cfg.Journal.Endpoint != "node-journal:9090" || cfg.Journal.BatchSize != 25 {
+		t.Fatalf("Journal = %+v", cfg.Journal)
+	}
+	if cfg.Journal.MaxSpoolBytes != 256<<20 ||
+		cfg.Journal.HeartbeatInterval != 30*time.Second ||
+		cfg.Journal.RequestTimeout != 10*time.Second {
+		t.Fatalf("Journal defaults = %+v", cfg.Journal)
+	}
+}
+
+func TestLoadRejectsInvalidJournalConfig(t *testing.T) {
+	t.Setenv("NODE_AGENT_JOURNAL_ENDPOINT", "node-journal:9090")
+	t.Setenv("NODE_AGENT_JOURNAL_BATCH_SIZE", "501")
+
+	_, err := Load()
+	if err == nil || !strings.Contains(err.Error(), "NODE_AGENT_JOURNAL_BATCH_SIZE") {
+		t.Fatalf("Load() error = %v, want batch size error", err)
+	}
 }
 
 func TestLoadCleanerImageUnusedGracePeriod(t *testing.T) {

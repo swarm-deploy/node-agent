@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"os"
@@ -13,7 +15,11 @@ import (
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"github.com/swarm-deploy/node-agent/internal/cleaner"
 	"github.com/swarm-deploy/node-agent/internal/config"
+	"github.com/swarm-deploy/node-agent/internal/journal"
 	"github.com/swarm-deploy/node-agent/internal/metrics"
+	pb "github.com/swarm-deploy/node-journal/pkg/grpc-api/nodejournal/v1"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/insecure"
 )
 
 const (
@@ -22,6 +28,8 @@ const (
 	metricsPath       = "/metrics"
 	readHeaderTimeout = 5 * time.Second
 )
+
+var version = "dev"
 
 func main() {
 	slog.SetDefault(slog.New(slog.NewJSONHandler(os.Stdout, nil)))
@@ -53,7 +61,6 @@ func main() {
 	entrypoints := []entrypoint.Entrypoint{
 		entrypoint.HTTPServer("metrics-server", metricsServer),
 	}
-
 	if cfg.Cleaner.Interval > 0 {
 		cleanupMetrics := metrics.NewCleanupCollector(metricsNamespace)
 		registerErr := prometheus.Register(cleanupMetrics)
@@ -78,11 +85,87 @@ func main() {
 		})
 	}
 
+	journalEntrypoints, journalConnection, journalSpool, err := setupJournal(cfg.Journal, dockerClient)
+	if err != nil {
+		slog.Error("failed to initialize node-journal integration", slog.Any("err", err))
+		closeDockerClient(dockerClient)
+		os.Exit(1)
+	}
+	entrypoints = append(entrypoints, journalEntrypoints...)
+
 	err = entrypoint.Run(entrypoints)
 	if err != nil {
 		slog.Error("[main] failed to run entrypoints", slog.Any("err", err))
 	}
+	closeJournal(journalConnection, journalSpool)
 	closeDockerClient(dockerClient)
+}
+
+func setupJournal(
+	cfg config.Journal,
+	dockerClient *client.Client,
+) ([]entrypoint.Entrypoint, *grpc.ClientConn, *journal.Spool, error) {
+	if cfg.Endpoint == "" {
+		return nil, nil, nil, nil
+	}
+	infoCtx, cancel := context.WithTimeout(context.Background(), cfg.RequestTimeout)
+	dockerInfo, err := dockerClient.Info(infoCtx)
+	cancel()
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("read Docker node identity: %w", err)
+	}
+	if dockerInfo.Swarm.NodeID == "" {
+		return nil, nil, nil, errors.New("node-journal integration requires a Docker Swarm node id")
+	}
+
+	spool, err := journal.OpenSpool(cfg.SpoolPath, cfg.MaxSpoolBytes)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	journalMetrics := journal.NewMetrics(metricsNamespace, spool)
+	for _, collector := range journalMetrics.Collectors() {
+		if err = prometheus.Register(collector); err != nil {
+			_ = spool.Close()
+			return nil, nil, nil, fmt.Errorf("register node-journal metrics: %w", err)
+		}
+	}
+	connection, err := grpc.NewClient(cfg.Endpoint, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		_ = spool.Close()
+		return nil, nil, nil, fmt.Errorf("initialize node-journal client: %w", err)
+	}
+	collector := journal.NewCollector(dockerClient, spool, journalMetrics)
+	sender := journal.NewSender(
+		pb.NewJournalWriteServiceClient(connection),
+		spool,
+		journal.ProducerMetadata{
+			NodeID:       dockerInfo.Swarm.NodeID,
+			NodeName:     dockerInfo.Name,
+			EngineID:     dockerInfo.ID,
+			AgentVersion: version,
+		},
+		cfg.BatchSize,
+		cfg.HeartbeatInterval,
+		cfg.RequestTimeout,
+		journalMetrics,
+	)
+	return []entrypoint.Entrypoint{
+		{Name: "journal-collector", Run: collector.Run},
+		{Name: "journal-sender", Run: sender.Run},
+	}, connection, spool, nil
+}
+
+func closeJournal(connection *grpc.ClientConn, spool *journal.Spool) {
+	if connection != nil {
+		if err := connection.Close(); err != nil {
+			slog.Error("[main] failed to close node-journal connection", slog.Any("err", err))
+		}
+	}
+	if spool != nil {
+		if err := spool.Close(); err != nil {
+			slog.Error("[main] failed to close node-journal spool", slog.Any("err", err))
+		}
+	}
 }
 
 func closeDockerClient(dockerClient *client.Client) {
