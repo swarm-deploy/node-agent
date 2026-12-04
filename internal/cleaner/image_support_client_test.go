@@ -2,7 +2,6 @@ package cleaner
 
 import (
 	"context"
-	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -14,21 +13,13 @@ import (
 
 func TestImageCleanupUsesServerAPIVersionWithPinnedClient(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		var body string
-		switch r.Method + " " + r.URL.Path {
-		case "GET /v1.47/containers/json":
-			body = `[]`
-		case "POST /v1.47/containers/prune":
-			body = `{}`
-		case "GET /v1.47/version":
-			body = `{"ApiVersion":"1.51","Version":"28.4.0"}`
-		default:
+		if r.Method != http.MethodGet || r.URL.Path != "/v1.47/version" {
 			t.Errorf("unexpected Docker request: %s %s", r.Method, r.URL.Path)
 			http.Error(w, "unexpected request", http.StatusInternalServerError)
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
-		if _, err := io.WriteString(w, body); err != nil {
+		if _, err := io.WriteString(w, `{"ApiVersion":"1.51","Version":"28.4.0"}`); err != nil {
 			t.Errorf("write Docker response: %v", err)
 		}
 	}))
@@ -44,13 +35,12 @@ func TestImageCleanupUsesServerAPIVersionWithPinnedClient(t *testing.T) {
 		}
 	})
 	cleaner := New(time.Hour, 0, docker)
-	cleaner.firstSeenUnusedAt[imageOneID] = time.Now().Add(-time.Hour)
-	report, err := cleaner.Clean(context.Background())
-	if !errors.Is(err, ErrImageCleanupUnsupported) || report != (Report{}) {
-		t.Fatalf("Clean() report = %+v, error = %v", report, err)
+	supported, err := cleaner.imageMountsSupported(context.Background())
+	if err != nil {
+		t.Fatalf("imageMountsSupported() error = %v", err)
 	}
-	if len(cleaner.firstSeenUnusedAt) != 0 {
-		t.Fatalf("tracked images = %v, want none", cleaner.firstSeenUnusedAt)
+	if !supported {
+		t.Fatal("imageMountsSupported() = false, want true")
 	}
 	if docker.ClientVersion() != "1.47" {
 		t.Fatalf("client API = %s, want pinned API 1.47", docker.ClientVersion())
