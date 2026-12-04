@@ -8,21 +8,22 @@ Node Agent for Docker Swarm nodes.
 - Collect volume usage metrics
 - Persist important Docker events locally and deliver them to Node Journal
 
-Image cleanup is enabled only when the daemon reports a maximum API version
-from `1.25` through `1.47`. On Docker Engine 28 and later (API `1.48` and later),
-Node Agent skips all image cleanup, clears its image timers, and reports an
-error. Container cleanup continues normally.
+On Docker Engine 28 and later (API `1.48` and later), Node Agent removes an
+eligible image only when Docker reports exactly one immutable repository digest
+and no mutable tags for it. The digest reference makes Docker apply its
+`type=image` mount conflict checks while avoiding a tag that could move to a
+different image between discovery and deletion. Dangling, tag-only, and
+multiply-referenced images are skipped without disabling cleanup for other safe
+candidates.
 
-This restriction prevents a race with `type=image` mounts: Docker can accept
-removal by immutable ID even when a container created after discovery mounts
-that image. `Force=false` and additional container snapshots do not prevent
-this race. The restriction applies even when no image mounts are currently
-listed. Newer API versions are not automatically trusted; image cleanup can
-be enabled for them only after daemon-side protection has been verified.
+When the containerd image store also reports that same digest in `RepoTags`,
+Node Agent treats it as a duplicate digest reference, not as a mutable tag.
 
-Node Agent checks the server's reported API version on every cleanup pass.
-Pinning the client's API version does not bypass this check. A failed version
-lookup or an unrecognized version also skips image cleanup and clears timers.
+On earlier Docker APIs, which cannot create `type=image` mounts, eligible images
+continue to be removed by immutable image ID. Node Agent checks the server's
+reported maximum API version on every cleanup pass; pinning the client API does
+not change this decision. A failed or invalid version lookup skips image cleanup
+for that pass and clears the in-memory grace-period timers.
 
 Image cleanup starts a timer when Node Agent first observes an unused image.
 Removal becomes eligible after `NODE_AGENT_CLEANER_IMAGE_UNUSED_GRACE_PERIOD`
@@ -42,10 +43,11 @@ was pruned before its references were observed, or a container or image listing
 fails, Node Agent skips image removal for that run and clears all timers.
 Container use that begins and ends between snapshots can go unobserved.
 
-Each removal request uses the immutable image ID with force and parent pruning
-disabled. Docker can reject removal of an image with multiple tags. Node Agent
-leaves those tags in place and continues with the other candidates. A `404` or
-`409` restarts the affected image's timer on its next unused observation.
+Removal always uses `Force=false` and disables parent pruning. Before API
+`1.48`, Node Agent submits the immutable image ID. On API `1.48` and later, it
+submits the single stable repository digest selected during discovery. A `404`
+or `409` restarts the affected image's timer on its next safe unused
+observation.
 
 Docker API connection settings are read from standard Docker environment variables
 (e.g. `DOCKER_HOST`, `DOCKER_TLS_VERIFY`, `DOCKER_CERT_PATH`).

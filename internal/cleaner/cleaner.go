@@ -72,12 +72,18 @@ func (c *Cleaner) Clean(ctx context.Context) (Report, error) {
 		clear(c.firstSeenUnusedAt)
 		return report, errors.Join(containerErr, discoveryErr)
 	}
-	if err := c.checkImageCleanupSupport(ctx); err != nil {
+	imageMountsSupported, supportErr := c.imageMountsSupported(ctx)
+	if supportErr != nil {
 		clear(c.firstSeenUnusedAt)
-		return report, err
+		return report, supportErr
 	}
 
-	discovery, discoveryErr := c.discoverUnusedImages(ctx, beforePrune, containers.ContainersDeleted)
+	discovery, discoveryErr := c.discoverUnusedImages(
+		ctx,
+		beforePrune,
+		containers.ContainersDeleted,
+		imageMountsSupported,
+	)
 	if discoveryErr != nil {
 		clear(c.firstSeenUnusedAt)
 		return report, discoveryErr
