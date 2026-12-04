@@ -4,58 +4,139 @@ import (
 	"context"
 	"errors"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/docker/docker/api/types/container"
+	"github.com/docker/docker/api/types/image"
 )
 
-func TestImageCleanupRejectsImageMountCapableAndUnknownAPIs(t *testing.T) {
-	for _, apiVersion := range []string{
-		"1.48", "1.51", "1.100", "2.0", "", "unknown", "1", "1.47.0", "1.+47", "1.047", "1.-1", "1.24",
-	} {
-		t.Run(apiVersion, func(t *testing.T) {
-			docker := dockerWithUnusedImage()
-			docker.serverAPIVersion = &apiVersion
-			docker.containers = []container.Summary{{ID: "job", ImageID: imageTwoID}}
-			docker.containerPruneReport = container.PruneReport{ContainersDeleted: []string{"job"}, SpaceReclaimed: 123}
-			cleaner := New(time.Hour, 0, docker)
-			cleaner.firstSeenUnusedAt[imageOneID] = time.Now().Add(-time.Hour)
-			cleaner.firstSeenUnusedAt[imageTwoID] = time.Now().Add(-time.Hour)
+const (
+	testDigestReference      = "example/app@sha256:1111111111111111111111111111111111111111111111111111111111111111"
+	testOtherDigestReference = "example/other@sha256:2222222222222222222222222222222222222222222222222222222222222222"
+)
 
-			report, err := cleaner.Clean(context.Background())
-			if !errors.Is(err, ErrImageCleanupUnsupported) {
-				t.Fatalf("Clean() error = %v, want unsupported image cleanup", err)
+func TestAPISupportsImageMounts(t *testing.T) {
+	tests := []struct {
+		version string
+		want    bool
+	}{
+		{version: "1.25", want: false},
+		{version: "1.47", want: false},
+		{version: "1.48", want: true},
+		{version: "1.100", want: true},
+		{version: "2.0", want: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.version, func(t *testing.T) {
+			got, err := apiSupportsImageMounts(tt.version)
+			if err != nil {
+				t.Fatalf("apiSupportsImageMounts() error = %v", err)
 			}
-			want := Report{ContainersDeleted: 1, ContainersReclaimedBytes: 123}
-			if report != want {
-				t.Fatalf("Clean() report = %+v, want %+v", report, want)
+			if got != tt.want {
+				t.Fatalf("apiSupportsImageMounts() = %t, want %t", got, tt.want)
 			}
-			assertNoImageDiscoveryOrTimers(t, cleaner, docker)
 		})
 	}
 }
 
-func assertNoImageDiscoveryOrTimers(t *testing.T, cleaner *Cleaner, docker *fakeDockerClient) {
-	t.Helper()
-	wantCalls := []string{"containers-list", "containers-prune", "server-version"}
+func TestAPISupportsImageMountsRejectsInvalidVersions(t *testing.T) {
+	for _, version := range []string{"", "unknown", "1", "1.47.0", "1.+47", "1.047", "1.-1", "0.99"} {
+		t.Run(version, func(t *testing.T) {
+			if _, err := apiSupportsImageMounts(version); err == nil {
+				t.Fatalf("apiSupportsImageMounts(%q) error = nil", version)
+			}
+		})
+	}
+}
+
+func TestImageCleanupUsesDigestReferenceWhenImageMountsAreSupported(t *testing.T) {
+	apiVersion := "1.48"
+	docker := &fakeDockerClient{
+		serverAPIVersion: &apiVersion,
+		images: []image.Summary{{
+			ID:          imageOneID,
+			RepoDigests: []string{testDigestReference},
+		}},
+		imageRemoveResponses: map[string][]image.DeleteResponse{
+			testDigestReference: {{Deleted: imageOneID}},
+		},
+	}
+
+	report, err := New(time.Hour, 0, docker).Clean(context.Background())
+	if err != nil {
+		t.Fatalf("Clean() error = %v", err)
+	}
+	if report.ImagesDeleted != 1 {
+		t.Fatalf("Clean() ImagesDeleted = %d, want 1", report.ImagesDeleted)
+	}
+	wantCalls := []string{
+		"containers-list",
+		"containers-prune",
+		"server-version",
+		"containers-list",
+		"images-list",
+		"image-remove:" + testDigestReference,
+	}
 	if !reflect.DeepEqual(docker.calls, wantCalls) {
 		t.Fatalf("cleanup calls = %v, want %v", docker.calls, wantCalls)
 	}
-	if len(docker.imageRemoveCalls) != 0 || len(cleaner.firstSeenUnusedAt) != 0 {
-		t.Fatalf("image removal calls = %v, timers = %v, want neither", docker.imageRemoveCalls, cleaner.firstSeenUnusedAt)
+}
+
+func TestImageCleanupSkipsUnsafeReferencesWhenImageMountsAreSupported(t *testing.T) {
+	apiVersion := "1.48"
+	tests := []struct {
+		name  string
+		image image.Summary
+	}{
+		{name: "dangling", image: image.Summary{ID: imageOneID}},
+		{name: "tag only", image: image.Summary{ID: imageOneID, RepoTags: []string{"example/app:old"}}},
+		{
+			name: "tag and digest",
+			image: image.Summary{
+				ID:          imageOneID,
+				RepoTags:    []string{"example/app:old"},
+				RepoDigests: []string{testDigestReference},
+			},
+		},
+		{
+			name: "multiple digests",
+			image: image.Summary{
+				ID:          imageOneID,
+				RepoDigests: []string{testDigestReference, testOtherDigestReference},
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			docker := &fakeDockerClient{
+				serverAPIVersion: &apiVersion,
+				images:           []image.Summary{tt.image},
+			}
+			cleaner := New(time.Hour, 0, docker)
+
+			report, err := cleaner.Clean(context.Background())
+			if err != nil {
+				t.Fatalf("Clean() error = %v", err)
+			}
+			if report.ImagesDeleted != 0 || len(docker.imageRemoveCalls) != 0 {
+				t.Fatalf("Clean() report = %+v, removal calls = %v", report, docker.imageRemoveCalls)
+			}
+			if len(cleaner.firstSeenUnusedAt) != 0 {
+				t.Fatalf("tracked images = %v, want none", cleaner.firstSeenUnusedAt)
+			}
+		})
 	}
 }
 
-func TestImageCleanupSupportsAPIsWithoutImageMounts(t *testing.T) {
-	for _, apiVersion := range []string{"1.25", "1.39", "1.47"} {
-		t.Run(apiVersion, func(t *testing.T) {
-			docker := dockerWithUnusedImage()
-			docker.serverAPIVersion = &apiVersion
-			assertImagesDeleted(t, New(time.Hour, 0, docker), 1)
-			assertRemovedReferences(t, docker, []string{imageOneID})
-		})
-	}
+func TestImageCleanupUsesImageIDBeforeImageMountAPI(t *testing.T) {
+	apiVersion := "1.47"
+	docker := dockerWithUnusedImage()
+	docker.serverAPIVersion = &apiVersion
+
+	assertImagesDeleted(t, New(time.Hour, 0, docker), 1)
+	assertRemovedReferences(t, docker, []string{imageOneID})
 }
 
 func TestImageCleanupRestartsGraceAfterServerVersionFailure(t *testing.T) {
@@ -73,7 +154,9 @@ func TestImageCleanupRestartsGraceAfterServerVersionFailure(t *testing.T) {
 	if !errors.Is(err, versionErr) || report.ImagesDeleted != 0 {
 		t.Fatalf("Clean() report = %+v, error = %v", report, err)
 	}
-	assertNoImageDiscoveryOrTimers(t, cleaner, docker)
+	if len(cleaner.firstSeenUnusedAt) != 0 {
+		t.Fatalf("tracked images = %v, want none", cleaner.firstSeenUnusedAt)
+	}
 
 	docker.serverVersionErr = nil
 	assertImagesDeleted(t, cleaner, 0)
@@ -83,23 +166,23 @@ func TestImageCleanupRestartsGraceAfterServerVersionFailure(t *testing.T) {
 	assertImagesDeleted(t, cleaner, 1)
 }
 
-func TestImageCleanupRechecksServerSupportAndRestartsGrace(t *testing.T) {
+func TestImageCleanupRestartsGraceWhenCandidateBecomesUnsafe(t *testing.T) {
 	now := time.Date(2026, time.December, 3, 0, 0, 0, 0, time.UTC)
 	docker := dockerWithUnusedImage()
 	cleaner := New(time.Hour, time.Hour, docker)
 	cleaner.now = func() time.Time { return now }
 	assertImagesDeleted(t, cleaner, 0)
 
-	// An upgraded daemon can create image mounts even if a client pins API 1.47.
 	now = now.Add(time.Hour)
 	apiVersion := "1.48"
 	docker.serverAPIVersion = &apiVersion
-	docker.calls = nil
 	report, err := cleaner.Clean(context.Background())
-	if !errors.Is(err, ErrImageCleanupUnsupported) || report.ImagesDeleted != 0 {
+	if err != nil || report.ImagesDeleted != 0 {
 		t.Fatalf("Clean() report = %+v, error = %v", report, err)
 	}
-	assertNoImageDiscoveryOrTimers(t, cleaner, docker)
+	if len(cleaner.firstSeenUnusedAt) != 0 {
+		t.Fatalf("tracked images = %v, want none", cleaner.firstSeenUnusedAt)
+	}
 
 	apiVersion = "1.47"
 	assertImagesDeleted(t, cleaner, 0)
@@ -107,4 +190,32 @@ func TestImageCleanupRechecksServerSupportAndRestartsGrace(t *testing.T) {
 	assertImagesDeleted(t, cleaner, 0)
 	now = now.Add(time.Nanosecond)
 	assertImagesDeleted(t, cleaner, 1)
+}
+
+func TestImageCleanupInvalidServerVersionFailsClosed(t *testing.T) {
+	apiVersion := "invalid"
+	docker := dockerWithUnusedImage()
+	docker.serverAPIVersion = &apiVersion
+
+	_, err := New(time.Hour, 0, docker).Clean(context.Background())
+	if err == nil || !strings.Contains(err.Error(), "invalid Docker API version") {
+		t.Fatalf("Clean() error = %v, want invalid Docker API version", err)
+	}
+}
+
+func TestImageCleanupStillReportsContainerCleanupWhenVersionIsInvalid(t *testing.T) {
+	apiVersion := "invalid"
+	docker := dockerWithUnusedImage()
+	docker.serverAPIVersion = &apiVersion
+	docker.containers = []container.Summary{{ID: "job", ImageID: imageTwoID}}
+	docker.containerPruneReport = container.PruneReport{ContainersDeleted: []string{"job"}, SpaceReclaimed: 123}
+
+	report, err := New(time.Hour, 0, docker).Clean(context.Background())
+	if err == nil {
+		t.Fatal("Clean() error = nil")
+	}
+	want := Report{ContainersDeleted: 1, ContainersReclaimedBytes: 123}
+	if report != want {
+		t.Fatalf("Clean() report = %+v, want %+v", report, want)
+	}
 }

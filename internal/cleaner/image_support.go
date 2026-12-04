@@ -2,45 +2,40 @@ package cleaner
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"strconv"
 	"strings"
 )
 
-// ErrImageCleanupUnsupported indicates that the daemon cannot safely support image cleanup.
-var ErrImageCleanupUnsupported = errors.New("image cleanup is disabled on this Docker daemon")
+const imageMountAPIMinor = 48
 
-const (
-	containerPruneAPIMinor = 25
-	imageMountAPIMinor     = 48
-)
-
-func (c *Cleaner) checkImageCleanupSupport(ctx context.Context) error {
-	// Image mounts were introduced in API 1.48. Docker's ImageRemove-by-ID
-	// conflict checks can miss these references, so a mount created after our
-	// snapshots can lose its image even with Force=false. Another snapshot
-	// cannot close that race. Fail closed until daemon-side protection exists.
-	//
-	// Query the server's maximum API version on every pass. A pinned/negotiated
-	// client API does not prevent other clients from creating image mounts.
+func (c *Cleaner) imageMountsSupported(ctx context.Context) (bool, error) {
 	server, err := c.docker.ServerVersion(ctx)
 	if err != nil {
-		return fmt.Errorf("check Docker API for image cleanup: %w", err)
+		return false, fmt.Errorf("check Docker API for image cleanup: %w", err)
 	}
-	if !supportsImageCleanup(server.APIVersion) {
-		return fmt.Errorf("%w: server API %q; only API 1.25 through 1.47 is supported because "+
-			"image mounts cannot be protected from concurrent deletion by ID", ErrImageCleanupUnsupported, server.APIVersion)
+	supported, err := apiSupportsImageMounts(server.APIVersion)
+	if err != nil {
+		return false, fmt.Errorf("check Docker API for image cleanup: %w", err)
 	}
-	return nil
+	return supported, nil
 }
 
-func supportsImageCleanup(apiVersion string) bool {
-	minorText, ok := strings.CutPrefix(apiVersion, "1.")
+func apiSupportsImageMounts(apiVersion string) (bool, error) {
+	majorText, minorText, ok := strings.Cut(apiVersion, ".")
 	if !ok {
-		return false
+		return false, fmt.Errorf("invalid Docker API version %q", apiVersion)
 	}
-	minor, err := strconv.Atoi(minorText)
-	return err == nil && strconv.Itoa(minor) == minorText &&
-		minor >= containerPruneAPIMinor && minor < imageMountAPIMinor
+	major, majorErr := strconv.Atoi(majorText)
+	minor, minorErr := strconv.Atoi(minorText)
+	if majorErr != nil || minorErr != nil || strconv.Itoa(major) != majorText || strconv.Itoa(minor) != minorText {
+		return false, fmt.Errorf("invalid Docker API version %q", apiVersion)
+	}
+	if major > 1 {
+		return true, nil
+	}
+	if major < 1 {
+		return false, fmt.Errorf("unsupported Docker API version %q", apiVersion)
+	}
+	return minor >= imageMountAPIMinor, nil
 }

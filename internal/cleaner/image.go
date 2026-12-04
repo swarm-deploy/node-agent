@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/containerd/errdefs"
@@ -19,10 +20,16 @@ type imageReport struct {
 	deleted int
 }
 
+type imageCandidate struct {
+	id               string
+	removalReference string
+}
+
 type imageDiscovery struct {
-	total      int
-	used       int
-	candidates []string
+	total         int
+	used          int
+	skippedUnsafe int
+	candidates    []imageCandidate
 }
 
 func (c *Cleaner) cleanImages(ctx context.Context, discovery imageDiscovery) (imageReport, error) {
@@ -32,13 +39,14 @@ func (c *Cleaner) cleanImages(ctx context.Context, discovery imageDiscovery) (im
 	deferred := 0
 	deleted := 0
 	deleteErrors := make([]error, 0)
-	for _, imageID := range discovery.candidates {
+	for _, candidate := range discovery.candidates {
+		imageID := candidate.id
 		if !c.gracePeriodElapsed(imageID, now) {
 			deferred++
 			continue
 		}
 
-		wasDeleted, removeErr := c.removeImage(ctx, imageID)
+		wasDeleted, removeErr := c.removeImage(ctx, candidate)
 		if removeErr != nil {
 			deleteErrors = append(deleteErrors, removeErr)
 		}
@@ -56,6 +64,7 @@ func (c *Cleaner) cleanImages(ctx context.Context, discovery imageDiscovery) (im
 		slog.Int("discovered_images", discovery.total),
 		slog.Int("used_images", discovery.used),
 		slog.Int("candidates", len(discovery.candidates)),
+		slog.Int("skipped_unsafe", discovery.skippedUnsafe),
 		slog.Int("deferred", deferred),
 		slog.Int("deleted_images", deleted),
 		slog.Int("delete_errors", len(deleteErrors)),
@@ -76,6 +85,7 @@ func (c *Cleaner) discoverUnusedImages(
 	ctx context.Context,
 	beforePrune []container.Summary,
 	pruned []string,
+	imageMountsSupported bool,
 ) (imageDiscovery, error) {
 	if err := checkPrunedContainers(beforePrune, pruned); err != nil {
 		return imageDiscovery{}, err
@@ -91,10 +101,12 @@ func (c *Cleaner) discoverUnusedImages(
 	}
 
 	localIDs := make(map[string]struct{}, len(images))
+	localImages := make(map[string]image.Summary, len(images))
 	parentImageIDs := make(map[string]struct{}, len(images))
 	for _, localImage := range images {
 		if localImage.ID != "" {
 			localIDs[localImage.ID] = struct{}{}
+			localImages[localImage.ID] = localImage
 		}
 		if localImage.ParentID != "" {
 			parentImageIDs[localImage.ParentID] = struct{}{}
@@ -105,22 +117,31 @@ func (c *Cleaner) discoverUnusedImages(
 	if err != nil {
 		return imageDiscovery{}, err
 	}
-	candidates := make([]string, 0, len(localIDs))
-	for id := range localIDs {
+	candidates := make([]imageCandidate, 0, len(localIDs))
+	skippedUnsafe := 0
+	for id, localImage := range localImages {
 		if _, used := usedImageIDs[id]; used {
 			continue
 		}
 		if _, hasChild := parentImageIDs[id]; hasChild {
 			continue
 		}
-		candidates = append(candidates, id)
+		candidate, safe := newImageCandidate(localImage, imageMountsSupported)
+		if !safe {
+			skippedUnsafe++
+			continue
+		}
+		candidates = append(candidates, candidate)
 	}
-	slices.Sort(candidates)
+	slices.SortFunc(candidates, func(a, b imageCandidate) int {
+		return strings.Compare(a.id, b.id)
+	})
 
 	return imageDiscovery{
-		total:      len(images),
-		used:       len(usedImageIDs),
-		candidates: candidates,
+		total:         len(images),
+		used:          len(usedImageIDs),
+		skippedUnsafe: skippedUnsafe,
+		candidates:    candidates,
 	}, nil
 }
 
@@ -177,10 +198,10 @@ func resolveMountImageID(name string, localIDs map[string]struct{}) (string, boo
 	return id, listed
 }
 
-func (c *Cleaner) resetNonCandidates(candidates []string) {
+func (c *Cleaner) resetNonCandidates(candidates []imageCandidate) {
 	candidateIDs := make(map[string]struct{}, len(candidates))
-	for _, imageID := range candidates {
-		candidateIDs[imageID] = struct{}{}
+	for _, candidate := range candidates {
+		candidateIDs[candidate.id] = struct{}{}
 	}
 	for imageID := range c.firstSeenUnusedAt {
 		if _, candidate := candidateIDs[imageID]; !candidate {
@@ -198,10 +219,25 @@ func (c *Cleaner) gracePeriodElapsed(imageID string, now time.Time) bool {
 	return now.Sub(firstSeen) >= c.imageUnusedGracePeriod
 }
 
-func (c *Cleaner) removeImage(ctx context.Context, imageID string) (bool, error) {
-	// Tags can move after discovery. Never fall back to a tag or force deletion
-	// when Docker rejects an ID because it still has multiple references.
-	response, err := c.docker.ImageRemove(ctx, imageID, image.RemoveOptions{
+func newImageCandidate(localImage image.Summary, imageMountsSupported bool) (imageCandidate, bool) {
+	if !imageMountsSupported {
+		return imageCandidate{id: localImage.ID, removalReference: localImage.ID}, true
+	}
+	if len(localImage.RepoTags) != 0 || len(localImage.RepoDigests) != 1 {
+		return imageCandidate{}, false
+	}
+	parsed, err := reference.ParseNormalizedNamed(localImage.RepoDigests[0])
+	if err != nil {
+		return imageCandidate{}, false
+	}
+	if _, ok := parsed.(reference.Digested); !ok {
+		return imageCandidate{}, false
+	}
+	return imageCandidate{id: localImage.ID, removalReference: localImage.RepoDigests[0]}, true
+}
+
+func (c *Cleaner) removeImage(ctx context.Context, candidate imageCandidate) (bool, error) {
+	response, err := c.docker.ImageRemove(ctx, candidate.removalReference, image.RemoveOptions{
 		Force:         false,
 		PruneChildren: false,
 	})
@@ -209,13 +245,14 @@ func (c *Cleaner) removeImage(ctx context.Context, imageID string) (bool, error)
 		slog.ErrorContext(
 			ctx,
 			"[image-cleaner] failed to remove image",
-			slog.String("image_id", imageID),
+			slog.String("image_id", candidate.id),
+			slog.String("removal_reference", candidate.removalReference),
 			slog.Any("err", err),
 		)
-		err = fmt.Errorf("remove image %q: %w", imageID, err)
+		err = fmt.Errorf("remove image %q using reference %q: %w", candidate.id, candidate.removalReference, err)
 	}
 
-	return responseDeletesImage(response, imageID), err
+	return responseDeletesImage(response, candidate.id), err
 }
 
 func responseDeletesImage(response []image.DeleteResponse, imageID string) bool {
