@@ -53,34 +53,52 @@ func TestAPISupportsImageMountsRejectsInvalidVersions(t *testing.T) {
 
 func TestImageCleanupUsesDigestReferenceWhenImageMountsAreSupported(t *testing.T) {
 	apiVersion := "1.48"
-	docker := &fakeDockerClient{
-		serverAPIVersion: &apiVersion,
-		images: []image.Summary{{
-			ID:          imageOneID,
-			RepoDigests: []string{testDigestReference},
-		}},
-		imageRemoveResponses: map[string][]image.DeleteResponse{
-			testDigestReference: {{Deleted: imageOneID}},
-		},
+	tests := []struct {
+		name     string
+		repoTags []string
+	}{
+		{name: "classic image store"},
+		{name: "containerd image store", repoTags: []string{testDigestReference}},
+		{name: "normalized digest reference", repoTags: []string{"docker.io/" + testDigestReference}},
 	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			docker := &fakeDockerClient{
+				serverAPIVersion: &apiVersion,
+				images: []image.Summary{{
+					ID:          imageOneID,
+					RepoTags:    tt.repoTags,
+					RepoDigests: []string{testDigestReference},
+				}},
+				imageRemoveResponses: map[string][]image.DeleteResponse{
+					testDigestReference: {{Deleted: imageOneID}},
+				},
+			}
 
-	report, err := New(time.Hour, 0, docker).Clean(context.Background())
-	if err != nil {
-		t.Fatalf("Clean() error = %v", err)
-	}
-	if report.ImagesDeleted != 1 {
-		t.Fatalf("Clean() ImagesDeleted = %d, want 1", report.ImagesDeleted)
-	}
-	wantCalls := []string{
-		"containers-list",
-		"containers-prune",
-		"server-version",
-		"containers-list",
-		"images-list",
-		"image-remove:" + testDigestReference,
-	}
-	if !reflect.DeepEqual(docker.calls, wantCalls) {
-		t.Fatalf("cleanup calls = %v, want %v", docker.calls, wantCalls)
+			report, err := New(time.Hour, 0, docker).Clean(context.Background())
+			if err != nil {
+				t.Fatalf("Clean() error = %v", err)
+			}
+			if report.ImagesDeleted != 1 {
+				t.Fatalf("Clean() ImagesDeleted = %d, want 1", report.ImagesDeleted)
+			}
+			wantCalls := []string{
+				"containers-list",
+				"containers-prune",
+				"server-version",
+				"containers-list",
+				"images-list",
+				"image-remove:" + testDigestReference,
+			}
+			if !reflect.DeepEqual(docker.calls, wantCalls) {
+				t.Fatalf("cleanup calls = %v, want %v", docker.calls, wantCalls)
+			}
+			for _, call := range docker.imageRemoveCalls {
+				if call.options.Force || call.options.PruneChildren {
+					t.Fatalf("ImageRemove() options = %#v, want no forced deletion or parent pruning", call.options)
+				}
+			}
+		})
 	}
 }
 
@@ -97,6 +115,38 @@ func TestImageCleanupSkipsUnsafeReferencesWhenImageMountsAreSupported(t *testing
 			image: image.Summary{
 				ID:          imageOneID,
 				RepoTags:    []string{"example/app:old"},
+				RepoDigests: []string{testDigestReference},
+			},
+		},
+		{
+			name: "containerd digest and mutable tag",
+			image: image.Summary{
+				ID:          imageOneID,
+				RepoTags:    []string{testDigestReference, "example/app:old"},
+				RepoDigests: []string{testDigestReference},
+			},
+		},
+		{
+			name: "different digest in RepoTags",
+			image: image.Summary{
+				ID:          imageOneID,
+				RepoTags:    []string{testOtherDigestReference},
+				RepoDigests: []string{testDigestReference},
+			},
+		},
+		{
+			name: "same digest in another repository",
+			image: image.Summary{
+				ID:          imageOneID,
+				RepoTags:    []string{strings.Replace(testDigestReference, "example/app", "example/other", 1)},
+				RepoDigests: []string{testDigestReference},
+			},
+		},
+		{
+			name: "invalid reference in RepoTags",
+			image: image.Summary{
+				ID:          imageOneID,
+				RepoTags:    []string{"<none>:<none>"},
 				RepoDigests: []string{testDigestReference},
 			},
 		},

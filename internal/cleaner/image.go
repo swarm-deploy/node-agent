@@ -223,7 +223,7 @@ func newImageCandidate(localImage image.Summary, imageMountsSupported bool) (ima
 	if !imageMountsSupported {
 		return imageCandidate{id: localImage.ID, removalReference: localImage.ID}, true
 	}
-	if len(localImage.RepoTags) != 0 || len(localImage.RepoDigests) != 1 {
+	if len(localImage.RepoDigests) != 1 {
 		return imageCandidate{}, false
 	}
 	parsed, err := reference.ParseNormalizedNamed(localImage.RepoDigests[0])
@@ -232,6 +232,14 @@ func newImageCandidate(localImage image.Summary, imageMountsSupported bool) (ima
 	}
 	if _, ok := parsed.(reference.Digested); !ok {
 		return imageCandidate{}, false
+	}
+	// The containerd image store also lists digest references in RepoTags.
+	// Accept only duplicates of the selected digest, never tags or other references.
+	for _, repoTag := range localImage.RepoTags {
+		tagRef, parseErr := reference.ParseNormalizedNamed(repoTag)
+		if parseErr != nil || tagRef.String() != parsed.String() {
+			return imageCandidate{}, false
+		}
 	}
 	return imageCandidate{id: localImage.ID, removalReference: localImage.RepoDigests[0]}, true
 }

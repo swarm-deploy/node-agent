@@ -16,6 +16,9 @@ different image between discovery and deletion. Dangling, tag-only, and
 multiply-referenced images are skipped without disabling cleanup for other safe
 candidates.
 
+When the containerd image store also reports that same digest in `RepoTags`,
+Node Agent treats it as a duplicate digest reference, not as a mutable tag.
+
 On earlier Docker APIs, which cannot create `type=image` mounts, eligible images
 continue to be removed by immutable image ID. Node Agent checks the server's
 reported maximum API version on every cleanup pass; pinning the client API does
