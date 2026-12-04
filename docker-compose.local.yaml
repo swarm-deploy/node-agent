@@ -1,6 +1,6 @@
 services:
   node-agent:
-    image: golang:1.26.2
+    image: golang:1.27.4
     container_name: swarm-deploy-node-agent
     working_dir: /app
     command: ["go", "run", "./cmd/node-agent"]
