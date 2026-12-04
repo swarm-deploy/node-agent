@@ -1,6 +1,7 @@
 package journal
 
 import (
+	"encoding/json"
 	"strings"
 	"testing"
 
@@ -39,6 +40,21 @@ func TestNormalizeContainerHealthEvent(t *testing.T) {
 	}
 	if _, exists := event.Attributes["credential-like-secret"]; exists {
 		t.Fatal("untrusted Docker label was forwarded")
+	}
+	var raw events.Message
+	if err = json.Unmarshal(event.Raw, &raw); err != nil {
+		t.Fatalf("raw Docker event is invalid: %v", err)
+	}
+	if raw.Type != message.Type || raw.Action != message.Action || raw.Actor.ID != message.Actor.ID {
+		t.Fatalf("raw Docker event identity = %+v, want %+v", raw, message)
+	}
+	if raw.Actor.Attributes["name"] != "container-name" ||
+		raw.Actor.Attributes[stackNameLabel] != "prod" ||
+		raw.Actor.Attributes[serviceNameLabel] != "prod_api" {
+		t.Fatalf("raw Docker event attributes = %#v", raw.Actor.Attributes)
+	}
+	if _, exists := raw.Actor.Attributes["credential-like-secret"]; exists {
+		t.Fatal("untrusted Docker label was included in raw event")
 	}
 	_, secondFingerprint, err := Normalize(message)
 	if err != nil || string(fingerprint) != string(secondFingerprint) {

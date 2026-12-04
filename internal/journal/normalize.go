@@ -3,7 +3,9 @@ package journal
 import (
 	"crypto/sha256"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"hash"
 	"sort"
 	"strconv"
@@ -76,7 +78,37 @@ func Normalize(message events.Message) (*pb.IncomingEvent, []byte, error) {
 	if err := validateNormalized(event); err != nil {
 		return nil, fingerprint, err
 	}
+	raw, err := sanitizedDockerEvent(message)
+	if err != nil {
+		return nil, fingerprint, err
+	}
+	event.Raw = raw
 	return event, fingerprint, nil
+}
+
+func sanitizedDockerEvent(message events.Message) ([]byte, error) {
+	attributes := make(map[string]string, 9)
+	for _, key := range [...]string{
+		"name",
+		"image",
+		stackNameLabel,
+		serviceNameLabel,
+		taskIDLabel,
+		taskNameLabel,
+		"container",
+		"exitCode",
+		"signal",
+	} {
+		if value, exists := message.Actor.Attributes[key]; exists {
+			attributes[key] = value
+		}
+	}
+	message.Actor.Attributes = attributes
+	raw, err := json.Marshal(message)
+	if err != nil {
+		return nil, fmt.Errorf("marshal sanitized Docker event: %w", err)
+	}
+	return raw, nil
 }
 
 func dockerEventFingerprint(message events.Message) []byte {
