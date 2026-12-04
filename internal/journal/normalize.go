@@ -125,43 +125,9 @@ func normalizedAction(
 	attributes := map[string]string{}
 	switch eventType {
 	case events.ContainerEventType:
-		if status, found := strings.CutPrefix(action, "health_status: "); found {
-			status = strings.TrimSpace(status)
-			switch status {
-			case "running", "healthy", "unhealthy":
-			default:
-				return "", nil, false
-			}
-			attributes["health_status"] = status
-			return "health_status", attributes, true
-		}
-		switch action {
-		case actionCreate, "start", "stop", actionDestroy, "restart", "die", "oom":
-			if action == "die" {
-				if restarting, err := strconv.ParseBool(source["restarting"]); err == nil {
-					attributes["restarting"] = strconv.FormatBool(restarting)
-				}
-				if runtimeSeconds, err := strconv.ParseUint(source["execDuration"], 10, 64); err == nil {
-					attributes["runtime_seconds"] = strconv.FormatUint(runtimeSeconds, 10)
-				}
-			}
-			return action, attributes, true
-		case "kill":
-			if signal := source["signal"]; signal != "" {
-				attributes["signal"] = signal
-			}
-			return action, attributes, true
-		default:
-			return "", nil, false
-		}
+		return normalizedContainerAction(action, source)
 	case events.NetworkEventType:
-		switch action {
-		case actionCreate, actionDestroy, "connect", "disconnect":
-			if networkType := strings.TrimSpace(source["type"]); validNormalizedString(networkType) && networkType != "" {
-				attributes["network_type"] = networkType
-			}
-			return action, attributes, true
-		}
+		return normalizedNetworkAction(action, source)
 	case events.VolumeEventType:
 		switch action {
 		case actionCreate, actionDestroy, "mount", "unmount":
@@ -185,6 +151,52 @@ func normalizedAction(
 		return "", nil, false
 	}
 	return "", nil, false
+}
+
+func normalizedContainerAction(action string, source map[string]string) (string, map[string]string, bool) {
+	attributes := map[string]string{}
+	if status, found := strings.CutPrefix(action, "health_status: "); found {
+		status = strings.TrimSpace(status)
+		switch status {
+		case "running", "healthy", "unhealthy":
+			attributes["health_status"] = status
+			return "health_status", attributes, true
+		default:
+			return "", nil, false
+		}
+	}
+	switch action {
+	case actionCreate, "start", "stop", actionDestroy, "restart", "oom":
+		return action, attributes, true
+	case "die":
+		if restarting, err := strconv.ParseBool(source["restarting"]); err == nil {
+			attributes["restarting"] = strconv.FormatBool(restarting)
+		}
+		if runtimeSeconds, err := strconv.ParseUint(source["execDuration"], 10, 64); err == nil {
+			attributes["runtime_seconds"] = strconv.FormatUint(runtimeSeconds, 10)
+		}
+		return action, attributes, true
+	case "kill":
+		if signal := source["signal"]; signal != "" {
+			attributes["signal"] = signal
+		}
+		return action, attributes, true
+	default:
+		return "", nil, false
+	}
+}
+
+func normalizedNetworkAction(action string, source map[string]string) (string, map[string]string, bool) {
+	switch action {
+	case actionCreate, actionDestroy, "connect", "disconnect":
+		attributes := map[string]string{}
+		if networkType := strings.TrimSpace(source["type"]); validNormalizedString(networkType) && networkType != "" {
+			attributes["network_type"] = networkType
+		}
+		return action, attributes, true
+	default:
+		return "", nil, false
+	}
 }
 
 func validateNormalized(event *pb.IncomingEvent) error {
