@@ -4,12 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"log/slog"
 	"time"
 
 	"github.com/docker/docker/api/types/events"
-	"github.com/docker/docker/api/types/filters"
 )
 
 type dockerEventClient interface {
@@ -70,94 +68,80 @@ func (c *Collector) Run(ctx context.Context) error {
 }
 
 func (c *Collector) collect(ctx context.Context) (bool, error) {
-	cursor, err := c.spool.CursorTime()
+	checkpoint, err := c.spool.DockerFingerprint()
 	if err != nil {
-		return false, fmt.Errorf("read Docker event cursor: %w", err)
+		return false, fmt.Errorf("read Docker event fingerprint: %w", err)
 	}
-	if cursor.IsZero() {
-		cursor = time.Now().UTC()
-		if err = c.spool.InitializeDockerCursor(cursor); err != nil {
-			return false, fmt.Errorf("initialize Docker event cursor: %w", err)
-		}
-	}
-	catchUpUntil := time.Now().UTC()
-	collected, seen, err := c.collectStream(ctx, cursor, catchUpUntil)
-	if err != nil {
-		return collected, err
-	}
-	if err = c.spool.AdvanceDockerCursor(catchUpUntil, []byte("catch-up-boundary")); err != nil {
-		return collected, fmt.Errorf("advance Docker event catch-up cursor: %w", err)
-	}
-	if seen >= dockerEventHistoryLimit {
-		if err = c.spool.AppendCollector(CollectorEvent("gap_detected", catchUpUntil)); err != nil {
-			return collected, err
-		}
-		c.metrics.collected.Inc()
-	}
-	liveCursor, err := c.spool.CursorTime()
-	if err != nil {
-		return collected, fmt.Errorf("read Docker event cursor after catch-up: %w", err)
-	}
-	liveCollected, _, err := c.collectStream(ctx, liveCursor, time.Time{})
-	return collected || liveCollected, err
+	// Start with the entire retained ring, including on the first run, so every
+	// subsequent replay can recognize its prefix even after clock corrections.
+	return c.collectStream(ctx, time.Unix(0, 0).UTC(), checkpoint)
 }
 
-//nolint:gocognit // Stream and error channels must be coordinated without losing the durable cursor.
-func (c *Collector) collectStream(ctx context.Context, since, until time.Time) (bool, int, error) {
-	options := events.ListOptions{}
-	options.Since = since.Format(time.RFC3339Nano)
-	if !until.IsZero() {
-		options.Until = until.Format(time.RFC3339Nano)
-	} else {
-		options.Filters = journaledEventFilters()
-	}
-
+// collectStream uses one unfiltered subscription for both replay and live events.
+// The fingerprint cache covers Docker's retained ring, including ignored events.
+//
+//nolint:gocognit // Stream errors, cancellation, and replay checkpoints share one ordered loop.
+func (c *Collector) collectStream(ctx context.Context, since time.Time, checkpoint []byte) (bool, error) {
 	streamCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	messages, errs := c.docker.Events(streamCtx, options)
+	messages, errs := c.docker.Events(streamCtx, events.ListOptions{Since: since.Format(time.RFC3339Nano)})
 	collected := false
-	seen := 0
 	for messages != nil || errs != nil {
 		select {
 		case <-ctx.Done():
-			return collected, seen, nil
+			return collected, ctx.Err()
 		case message, open := <-messages:
 			if !open {
 				messages = nil
 				continue
 			}
-			seen++
-			inserted, handleErr := c.handleMessage(message)
-			if handleErr != nil {
-				return collected, seen, handleErr
+			if err := ctx.Err(); err != nil {
+				return collected, err
 			}
-			if inserted {
-				collected = true
+			if len(checkpoint) > 0 {
+				reached, err := c.checkReplay(message, checkpoint)
+				if err != nil {
+					return collected, err
+				}
+				if reached {
+					checkpoint = nil
+				}
 			}
+			inserted, err := c.handleMessage(message)
+			if err != nil {
+				return collected, err
+			}
+			collected = collected || inserted
 		case streamErr, open := <-errs:
 			if !open {
 				errs = nil
 				continue
 			}
-			if errors.Is(streamErr, io.EOF) && !until.IsZero() {
-				return collected, seen, nil
-			}
-			if streamErr != nil && !errors.Is(streamErr, context.Canceled) {
-				return collected, seen, streamErr
+			if streamErr != nil {
+				return collected, streamErr
 			}
 		}
 	}
-	return collected, seen, errors.New("docker event stream closed without an error")
+	return collected, errors.New("docker event stream closed without an error")
 }
 
-func journaledEventFilters() filters.Args {
-	return filters.NewArgs(
-		filters.Arg("type", string(events.ContainerEventType)),
-		filters.Arg("type", string(events.NetworkEventType)),
-		filters.Arg("type", string(events.VolumeEventType)),
-		filters.Arg("type", string(events.ImageEventType)),
-		filters.Arg("type", string(events.DaemonEventType)),
-	)
+// An unseen event before the saved checkpoint means continuity cannot be proven.
+// Record that fact before advancing the checkpoint, even if the ring is not full
+// (for example after a daemon restart).
+func (c *Collector) checkReplay(message events.Message, checkpoint []byte) (bool, error) {
+	fingerprint := dockerEventFingerprint(message)
+	if string(fingerprint) == string(checkpoint) {
+		return true, nil
+	}
+	known, err := c.spool.HasDockerFingerprint(fingerprint)
+	if err != nil || known {
+		return false, err
+	}
+	if err = c.spool.AppendCollector(CollectorEvent("gap_detected", time.Now())); err != nil {
+		return false, err
+	}
+	c.metrics.collected.Inc()
+	return true, nil
 }
 
 func (c *Collector) handleMessage(message events.Message) (bool, error) {

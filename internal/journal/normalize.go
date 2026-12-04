@@ -67,6 +67,8 @@ func Normalize(message events.Message) (*pb.IncomingEvent, []byte, error) {
 				event.ExitCode = &parsed
 			}
 		}
+	case events.NetworkEventType:
+		event.ContainerId = actorAttributes["container"]
 	case events.ImageEventType:
 		event.Image = firstNonEmpty(actorAttributes["name"], actorAttributes["image"], message.Actor.ID)
 	default:

@@ -76,3 +76,25 @@ func TestNormalizeIgnoresNoisyAndRejectsOversizedEvents(t *testing.T) {
 func errorsIsIgnored(err error) bool {
 	return err == errIgnoredEvent
 }
+
+func TestNormalizeNetworkEventPreservesContainerReference(t *testing.T) {
+	for _, action := range []events.Action{events.ActionConnect, events.ActionDisconnect} {
+		t.Run(string(action), func(t *testing.T) {
+			event, _, err := Normalize(events.Message{
+				Type: events.NetworkEventType, Action: action, TimeNano: 1_700_000_000_000_000_042,
+				Actor: events.Actor{ID: "network-id", Attributes: map[string]string{
+					"name": "prod_default", "container": "container-id", "secret": "do-not-forward",
+				}},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if event.ContainerId != "container-id" || event.ActorId != "network-id" {
+				t.Fatalf("network/container references = %+v", event)
+			}
+			if _, exists := event.Attributes["secret"]; exists {
+				t.Fatal("arbitrary attribute was forwarded")
+			}
+		})
+	}
+}

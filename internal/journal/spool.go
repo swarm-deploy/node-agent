@@ -12,7 +12,6 @@ import (
 	"github.com/google/uuid"
 	pb "github.com/swarm-deploy/node-journal/pkg/grpc-api/nodejournal/v1"
 	bolt "go.etcd.io/bbolt"
-	bolterrors "go.etcd.io/bbolt/errors"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -20,6 +19,8 @@ const (
 	spoolFileMode    = 0o600
 	encodedUint64Len = 8
 	decimalBase      = 10
+	// Keep more than Docker's ring to tolerate concurrent event publication.
+	dockerFingerprintLimit = 2 * dockerEventHistoryLimit
 )
 
 var ErrSpoolFull = errors.New("journal spool is full")
@@ -27,7 +28,9 @@ var ErrSpoolFull = errors.New("journal spool is full")
 var (
 	metaBucket               = []byte("meta")
 	eventsBucket             = []byte("events")
-	cursorFingerprintsBucket = []byte("cursor_fingerprints")
+	dockerFingerprintsBucket = []byte("docker_fingerprints")
+	fingerprintOrderBucket   = []byte("docker_fingerprint_order")
+	lastFingerprintKey       = []byte("last_docker_fingerprint")
 	producerIDKey            = []byte("producer_id")
 	nextSequenceKey          = []byte("next_sequence")
 	acknowledgedSequenceKey  = []byte("acknowledged_sequence")
@@ -69,7 +72,10 @@ func OpenSpool(path string, maxBytes int64) (*Spool, error) {
 		if _, createErr = tx.CreateBucketIfNotExists(eventsBucket); createErr != nil {
 			return createErr
 		}
-		if _, createErr = tx.CreateBucketIfNotExists(cursorFingerprintsBucket); createErr != nil {
+		if _, createErr = tx.CreateBucketIfNotExists(dockerFingerprintsBucket); createErr != nil {
+			return createErr
+		}
+		if _, createErr = tx.CreateBucketIfNotExists(fingerprintOrderBucket); createErr != nil {
 			return createErr
 		}
 		if meta.Get(producerIDKey) == nil {
@@ -102,7 +108,7 @@ func (s *Spool) ProducerID() (string, error) {
 }
 
 // AppendDocker stores a normalized Docker event and advances the durable Docker cursor.
-// Replayed events at the cursor timestamp are ignored by fingerprint.
+// Replayed events are ignored by fingerprint, independently of timestamp order.
 func (s *Spool) AppendDocker(event *pb.IncomingEvent, fingerprint []byte) (bool, error) {
 	if event == nil || event.OccurredAt == nil {
 		return false, errors.New("journal event and occurred_at are required")
@@ -136,33 +142,13 @@ func (s *Spool) AdvanceDockerCursor(at time.Time, fingerprint []byte) error {
 	})
 }
 
-func (s *Spool) InitializeDockerCursor(at time.Time) error {
-	if at.IsZero() {
-		return errors.New("docker cursor timestamp is required")
-	}
-	return s.db.Update(func(tx *bolt.Tx) error {
-		meta := tx.Bucket(metaBucket)
-		if getInt64(meta, cursorTimeKey) != 0 {
-			return nil
-		}
-		return advanceCursor(tx, at.UnixNano(), []byte("initial-cursor"))
-	})
-}
-
 //nolint:gocognit // The transaction deliberately keeps event, sequence, byte count, and cursor updates atomic.
 func (s *Spool) append(event *pb.IncomingEvent, cursorTime int64, fingerprint []byte, updateCursor bool) (bool, error) {
 	inserted := false
 	err := s.db.Update(func(tx *bolt.Tx) error {
 		meta := tx.Bucket(metaBucket)
-		if updateCursor {
-			storedCursor := getInt64(meta, cursorTimeKey)
-			if cursorTime < storedCursor {
-				return nil
-			}
-			fingerprints := tx.Bucket(cursorFingerprintsBucket)
-			if cursorTime == storedCursor && fingerprints.Get(fingerprint) != nil {
-				return nil
-			}
+		if updateCursor && tx.Bucket(dockerFingerprintsBucket).Get(fingerprint) != nil {
+			return nil
 		}
 
 		sequence := getUint64(meta, nextSequenceKey)
@@ -384,31 +370,57 @@ func putUint64(bucket *bolt.Bucket, key []byte, value uint64) error {
 	return bucket.Put(key, encoded)
 }
 
+func (s *Spool) DockerFingerprint() ([]byte, error) {
+	var fingerprint []byte
+	err := s.db.View(func(tx *bolt.Tx) error {
+		fingerprint = append([]byte(nil), tx.Bucket(metaBucket).Get(lastFingerprintKey)...)
+		return nil
+	})
+	return fingerprint, err
+}
+
+func (s *Spool) HasDockerFingerprint(fingerprint []byte) (bool, error) {
+	var known bool
+	err := s.db.View(func(tx *bolt.Tx) error {
+		known = tx.Bucket(dockerFingerprintsBucket).Get(fingerprint) != nil
+		return nil
+	})
+	return known, err
+}
+
 func advanceCursor(tx *bolt.Tx, cursorTime int64, fingerprint []byte) error {
+	fingerprints := tx.Bucket(dockerFingerprintsBucket)
+	if fingerprints.Get(fingerprint) != nil {
+		return nil
+	}
+	order := tx.Bucket(fingerprintOrderBucket)
+	sequence, err := order.NextSequence()
+	if err != nil {
+		return err
+	}
+	key := sequenceKey(sequence)
+	if err = fingerprints.Put(fingerprint, key); err != nil {
+		return err
+	}
+	if err = order.Put(key, fingerprint); err != nil {
+		return err
+	}
+	if sequence > dockerFingerprintLimit {
+		oldest := sequenceKey(sequence - dockerFingerprintLimit)
+		if err = fingerprints.Delete(order.Get(oldest)); err != nil {
+			return err
+		}
+		if err = order.Delete(oldest); err != nil {
+			return err
+		}
+	}
 	meta := tx.Bucket(metaBucket)
-	storedCursor := getInt64(meta, cursorTimeKey)
-	if cursorTime < storedCursor {
-		return nil
-	}
-	fingerprints := tx.Bucket(cursorFingerprintsBucket)
-	if cursorTime == storedCursor && fingerprints.Get(fingerprint) != nil {
-		return nil
-	}
-	if cursorTime > storedCursor {
-		if err := tx.DeleteBucket(cursorFingerprintsBucket); err != nil &&
-			!errors.Is(err, bolterrors.ErrBucketNotFound) {
-			return err
-		}
-		var err error
-		fingerprints, err = tx.CreateBucket(cursorFingerprintsBucket)
-		if err != nil {
-			return err
-		}
+	if cursorTime > getInt64(meta, cursorTimeKey) {
 		if err = putInt64(meta, cursorTimeKey, cursorTime); err != nil {
 			return err
 		}
 	}
-	return fingerprints.Put(fingerprint, nil)
+	return meta.Put(lastFingerprintKey, fingerprint)
 }
 
 func getInt64(bucket *bolt.Bucket, key []byte) int64 {

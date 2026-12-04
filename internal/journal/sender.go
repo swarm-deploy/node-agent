@@ -10,6 +10,14 @@ import (
 	pb "github.com/swarm-deploy/node-journal/pkg/grpc-api/nodejournal/v1"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/encoding/protowire"
+	"google.golang.org/protobuf/proto"
+)
+
+const (
+	appendEventsFieldNumber = 2
+	defaultMaxRequestBytes  = 2 << 20
+	batchReductionFactor    = 2
 )
 
 type Sender struct {
@@ -103,11 +111,15 @@ func (s *Sender) send(ctx context.Context, events []*pb.IncomingEvent) error {
 	}
 	requestCtx, cancel := context.WithTimeout(ctx, s.requestTimeout)
 	defer cancel()
-	response, err := s.client.AppendEvents(requestCtx, &pb.AppendEventsRequest{
-		Producer: producer,
-		Events:   events,
-	})
+	request := boundedAppendRequest(producer, events)
+	response, err := s.client.AppendEvents(requestCtx, request)
 	if err != nil {
+		// A smaller server limit must not trap the same oversized batch at the
+		// head of the spool. Keep normal backoff because this code also denotes
+		// a full server queue; a single event remains durable and retryable.
+		if status.Code(err) == codes.ResourceExhausted && len(request.Events) > 1 {
+			s.batchSize = max(1, len(request.Events)/batchReductionFactor)
+		}
 		if status.Code(err) == codes.FailedPrecondition {
 			if reconcileErr := s.reconcileSequenceFailure(err); reconcileErr != nil {
 				return errors.Join(err, reconcileErr)
@@ -126,6 +138,20 @@ func (s *Sender) send(ctx context.Context, events []*pb.IncomingEvent) error {
 	s.metrics.sent.Add(float64(response.GetIngested()))
 	s.metrics.deduplicated.Add(float64(response.GetDeduplicated()))
 	return nil
+}
+
+func boundedAppendRequest(producer *pb.ProducerMetadata, events []*pb.IncomingEvent) *pb.AppendEventsRequest {
+	request := &pb.AppendEventsRequest{Producer: producer}
+	size := proto.Size(request)
+	for _, event := range events {
+		eventSize := protowire.SizeTag(appendEventsFieldNumber) + protowire.SizeBytes(proto.Size(event))
+		if len(request.Events) > 0 && size+eventSize > defaultMaxRequestBytes {
+			break
+		}
+		request.Events = append(request.Events, event)
+		size += eventSize
+	}
+	return request
 }
 
 func (s *Sender) heartbeat(ctx context.Context) error {

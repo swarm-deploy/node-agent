@@ -2,6 +2,7 @@ package journal
 
 import (
 	"context"
+	"errors"
 	"io"
 	"path/filepath"
 	"testing"
@@ -62,12 +63,12 @@ func TestCollectorPersistsSelectedEventsAndAdvancesIgnoredCursor(t *testing.T) {
 	metrics := NewMetrics("test_collector", spool)
 	collector := NewCollector(docker, spool, metrics)
 
-	collected, seen, err := collector.collectStream(context.Background(), base, base.Add(3*time.Second))
-	if err != nil {
+	collected, err := collector.collectStream(context.Background(), base, nil)
+	if !errors.Is(err, io.EOF) {
 		t.Fatal(err)
 	}
-	if !collected || seen != 2 {
-		t.Fatalf("collectStream() = %v, %d, want true, 2", collected, seen)
+	if !collected {
+		t.Fatal("collectStream() did not collect any events")
 	}
 	eventsInSpool, err := spool.Pending(10)
 	if err != nil || len(eventsInSpool) != 1 || eventsInSpool[0].ActorId != "stored" {
@@ -77,7 +78,7 @@ func TestCollectorPersistsSelectedEventsAndAdvancesIgnoredCursor(t *testing.T) {
 	if err != nil || !cursor.Equal(base.Add(2*time.Second)) {
 		t.Fatalf("CursorTime() = %s, %v", cursor, err)
 	}
-	if docker.options.Since == "" || docker.options.Until == "" {
+	if docker.options.Since == "" || docker.options.Until != "" {
 		t.Fatalf("Events options = %+v", docker.options)
 	}
 }

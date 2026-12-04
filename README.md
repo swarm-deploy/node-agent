@@ -78,11 +78,21 @@ and volume lifecycle events, selected image events, and daemon reloads. It never
 forwards raw Docker event payloads, arbitrary labels, or exec commands. Standard
 Swarm labels are used only to populate stack, service, and task fields.
 
-Collection resumes from the durable Docker cursor after a restart or stream
-failure. Docker retains a bounded event history; when a catch-up reaches the
-known 256-event history limit, Node Agent records `collector/gap_detected`. If
-the local spool reaches its configured limit, collection pauses until delivery
-frees space and records `collector/spool_overflow` before resuming.
+Collection uses one Docker subscription for retained history and live events.
+On initial startup, collection includes Docker's currently retained events.
+After a restart or stream failure, the agent replays the retained history and
+recognizes duplicates using a durable, bounded fingerprint cache. Events with
+older timestamps are retained, including after clock corrections. If a new event
+arrives before the saved checkpoint is found in the replay, the agent records
+`collector/gap_detected`: continuity cannot be proven, including after a Docker
+restart. Docker only retains its latest 256 events, so older missing events
+cannot be recovered.
+
+Batches respect Node Journal's default 2 MiB request limit, including protobuf
+encoding and producer metadata. If the server returns `ResourceExhausted`, the
+agent reduces multi-event batches and retries with backoff; rejected events stay
+in the spool. If the local spool reaches its configured limit, collection pauses
+until delivery frees space and records `collector/spool_overflow` before resuming.
 
 ## Run
 

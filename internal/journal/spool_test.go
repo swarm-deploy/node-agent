@@ -36,7 +36,7 @@ func TestSpoolPersistsProducerAndOrdersEvents(t *testing.T) {
 		t.Fatalf("AppendDocker(second) = %v, %v", inserted, err)
 	}
 	inserted, err = spool.AppendDocker(testEvent(at.Add(-time.Nanosecond), "create"), []byte("old"))
-	if err != nil || inserted {
+	if err != nil || !inserted {
 		t.Fatalf("AppendDocker(old) = %v, %v", inserted, err)
 	}
 
@@ -44,14 +44,14 @@ func TestSpoolPersistsProducerAndOrdersEvents(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(events) != 2 || events[0].Sequence != 1 || events[1].Sequence != 2 {
-		t.Fatalf("Pending() = %+v, want sequences 1,2", events)
+	if len(events) != 3 || events[0].Sequence != 1 || events[1].Sequence != 2 || events[2].Sequence != 3 {
+		t.Fatalf("Pending() = %+v, want sequences 1,2,3", events)
 	}
 	if err = spool.Acknowledge(1); err != nil {
 		t.Fatal(err)
 	}
 	events, err = spool.Pending(10)
-	if err != nil || len(events) != 1 || events[0].Sequence != 2 {
+	if err != nil || len(events) != 2 || events[0].Sequence != 2 || events[1].Sequence != 3 {
 		t.Fatalf("Pending() after ack = %+v, %v", events, err)
 	}
 	cursor, err := spool.CursorTime()
