@@ -5,18 +5,14 @@ import (
 	"fmt"
 	"log/slog"
 
+	"github.com/docker/docker/api/types/container"
 	"github.com/docker/docker/api/types/filters"
 )
 
-type containerReport struct {
-	deleted        int
-	reclaimedBytes uint64
-}
-
-func (c *Cleaner) cleanContainers(ctx context.Context) (containerReport, error) {
+func (c *Cleaner) cleanContainers(ctx context.Context) (container.PruneReport, error) {
 	report, err := c.docker.ContainersPrune(ctx, filters.NewArgs())
 	if err != nil {
-		return containerReport{}, fmt.Errorf("clean containers: %w", err)
+		return container.PruneReport{}, fmt.Errorf("clean containers: %w", err)
 	}
 
 	slog.InfoContext(
@@ -26,8 +22,5 @@ func (c *Cleaner) cleanContainers(ctx context.Context) (containerReport, error) 
 		slog.Uint64("reclaimed_space", report.SpaceReclaimed),
 	)
 
-	return containerReport{
-		deleted:        len(report.ContainersDeleted),
-		reclaimedBytes: report.SpaceReclaimed,
-	}, nil
+	return report, nil
 }

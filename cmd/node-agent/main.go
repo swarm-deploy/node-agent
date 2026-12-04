@@ -63,7 +63,11 @@ func main() {
 			os.Exit(1)
 		}
 
-		clean := cleaner.New(cfg.Cleaner.Interval, dockerClient)
+		clean := cleaner.New(
+			cfg.Cleaner.Interval,
+			cfg.Cleaner.ImageUnusedGracePeriod,
+			dockerClient,
+		)
 
 		entrypoints = append(entrypoints, entrypoint.Entrypoint{
 			Name: "cleaner",
