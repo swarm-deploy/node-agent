@@ -28,7 +28,8 @@ func apiSupportsImageMounts(apiVersion string) (bool, error) {
 	}
 	major, majorErr := strconv.Atoi(majorText)
 	minor, minorErr := strconv.Atoi(minorText)
-	if majorErr != nil || minorErr != nil || strconv.Itoa(major) != majorText || strconv.Itoa(minor) != minorText {
+	if majorErr != nil || minorErr != nil || minor < 0 ||
+		strconv.Itoa(major) != majorText || strconv.Itoa(minor) != minorText {
 		return false, fmt.Errorf("invalid Docker API version %q", apiVersion)
 	}
 	if major > 1 {
