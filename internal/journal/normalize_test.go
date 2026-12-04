@@ -77,13 +77,52 @@ func errorsIsIgnored(err error) bool {
 	return err == errIgnoredEvent
 }
 
+func TestNormalizeContainerDieEventPreservesTypedDiagnostics(t *testing.T) {
+	event, _, err := Normalize(events.Message{
+		Type: events.ContainerEventType, Action: events.ActionDie, TimeNano: 1,
+		Actor: events.Actor{Attributes: map[string]string{
+			"restarting":   "TRUE",
+			"execDuration": "42",
+			"secret":       "do-not-forward",
+		}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if event.Attributes["restarting"] != "true" || event.Attributes["runtime_seconds"] != "42" {
+		t.Fatalf("typed diagnostics = %#v", event.Attributes)
+	}
+	if _, exists := event.Attributes["execDuration"]; exists {
+		t.Fatal("Docker-specific attribute name was forwarded")
+	}
+	if _, exists := event.Attributes["secret"]; exists {
+		t.Fatal("arbitrary attribute was forwarded")
+	}
+}
+
+func TestNormalizeContainerDieEventIgnoresMalformedDiagnostics(t *testing.T) {
+	event, _, err := Normalize(events.Message{
+		Type: events.ContainerEventType, Action: events.ActionDie, TimeNano: 1,
+		Actor: events.Actor{Attributes: map[string]string{
+			"restarting":   "sometimes",
+			"execDuration": "-1",
+		}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(event.Attributes) != 0 {
+		t.Fatalf("malformed diagnostics were forwarded: %#v", event.Attributes)
+	}
+}
+
 func TestNormalizeNetworkEventPreservesContainerReference(t *testing.T) {
 	for _, action := range []events.Action{events.ActionConnect, events.ActionDisconnect} {
 		t.Run(string(action), func(t *testing.T) {
 			event, _, err := Normalize(events.Message{
 				Type: events.NetworkEventType, Action: action, TimeNano: 1_700_000_000_000_000_042,
 				Actor: events.Actor{ID: "network-id", Attributes: map[string]string{
-					"name": "prod_default", "container": "container-id", "secret": "do-not-forward",
+					"name": "prod_default", "container": "container-id", "type": "overlay", "secret": "do-not-forward",
 				}},
 			})
 			if err != nil {
@@ -91,6 +130,9 @@ func TestNormalizeNetworkEventPreservesContainerReference(t *testing.T) {
 			}
 			if event.ContainerId != "container-id" || event.ActorId != "network-id" {
 				t.Fatalf("network/container references = %+v", event)
+			}
+			if event.Attributes["network_type"] != "overlay" {
+				t.Fatalf("network attributes = %#v", event.Attributes)
 			}
 			if _, exists := event.Attributes["secret"]; exists {
 				t.Fatal("arbitrary attribute was forwarded")

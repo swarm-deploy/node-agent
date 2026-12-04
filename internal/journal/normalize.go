@@ -137,6 +137,14 @@ func normalizedAction(
 		}
 		switch action {
 		case actionCreate, "start", "stop", actionDestroy, "restart", "die", "oom":
+			if action == "die" {
+				if restarting, err := strconv.ParseBool(source["restarting"]); err == nil {
+					attributes["restarting"] = strconv.FormatBool(restarting)
+				}
+				if runtimeSeconds, err := strconv.ParseUint(source["execDuration"], 10, 64); err == nil {
+					attributes["runtime_seconds"] = strconv.FormatUint(runtimeSeconds, 10)
+				}
+			}
 			return action, attributes, true
 		case "kill":
 			if signal := source["signal"]; signal != "" {
@@ -149,6 +157,9 @@ func normalizedAction(
 	case events.NetworkEventType:
 		switch action {
 		case actionCreate, actionDestroy, "connect", "disconnect":
+			if networkType := strings.TrimSpace(source["type"]); validNormalizedString(networkType) && networkType != "" {
+				attributes["network_type"] = networkType
+			}
 			return action, attributes, true
 		}
 	case events.VolumeEventType:
@@ -195,7 +206,7 @@ func validateNormalized(event *pb.IncomingEvent) error {
 		event.Image,
 	}
 	for _, value := range fields {
-		if len(value) > 4096 || !utf8.ValidString(value) || strings.ContainsRune(value, 0) {
+		if !validNormalizedString(value) {
 			return errors.New("docker event contains invalid or oversized metadata")
 		}
 	}
@@ -205,6 +216,10 @@ func validateNormalized(event *pb.IncomingEvent) error {
 		}
 	}
 	return nil
+}
+
+func validNormalizedString(value string) bool {
+	return len(value) <= 4096 && utf8.ValidString(value) && !strings.ContainsRune(value, 0)
 }
 
 func firstNonEmpty(values ...string) string {
