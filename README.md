@@ -137,6 +137,7 @@ services:
       NODE_AGENT_JOURNAL_ENDPOINT: "node-journal:9090"
       NODE_AGENT_JOURNAL_SPOOL_PATH: "/data/journal-spool.db"
       NODE_AGENT_METRICS_ENABLED: "true"
+      NODE_AGENT_METRICS_INTERVAL: "15s"
       NODE_AGENT_METRICS_CGROUP_ROOT: "/host/cgroup"
       NODE_AGENT_METRICS_PROC_ROOT: "/host/proc"
     volumes:
