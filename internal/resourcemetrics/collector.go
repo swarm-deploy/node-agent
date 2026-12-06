@@ -5,6 +5,8 @@ import (
 	"errors"
 	"io/fs"
 	"log/slog"
+	"os"
+	"path/filepath"
 	"sync"
 	"time"
 
@@ -22,6 +24,7 @@ type sampler struct {
 	procRoot, cgroupRoot, nodeID string
 	previous                     map[string]previousReading
 	cpu                          cpuTimes
+	missingCgroups               bool
 }
 
 func (s *sampler) collect(
@@ -37,6 +40,7 @@ func (s *sampler) collect(
 	}
 	batch := &pb.PushMetricsBatchRequest{NodeId: s.nodeID, CollectedAt: timestamppb.New(at), Headroom: headroom}
 	next := make(map[string]previousReading, len(containers))
+	missing := 0
 	for id, meta := range containers {
 		if ctx.Err() != nil {
 			return nil
@@ -46,7 +50,9 @@ func (s *sampler) collect(
 		}
 		now, readErr := readCounters(s.cgroupRoot, id, at)
 		if readErr != nil {
-			if !errors.Is(readErr, fs.ErrNotExist) {
+			if errors.Is(readErr, fs.ErrNotExist) {
+				missing++
+			} else {
 				slog.Warn(
 					"failed to read container resource counters",
 					slog.String("container_id", id),
@@ -55,6 +61,7 @@ func (s *sampler) collect(
 			}
 			continue
 		}
+		s.missingCgroups = false
 		prev := s.previous[id]
 		if prev.meta == meta {
 			if observed := sample(id, meta, prev.counters, now); observed != nil {
@@ -62,6 +69,12 @@ func (s *sampler) collect(
 			}
 		}
 		next[id] = previousReading{meta: meta, counters: now}
+	}
+	if missing > 0 && missing == len(containers) && !s.missingCgroups {
+		slog.Warn("resource metrics cannot find cgroups for any running container; "+
+			"check NODE_AGENT_METRICS_CGROUP_ROOT and mount /sys/fs/cgroup:/host/cgroup:ro from a cgroups v2 host",
+			slog.String("cgroup_root", s.cgroupRoot))
+		s.missingCgroups = true
 	}
 	s.previous = next
 	if warmingUp {
@@ -86,13 +99,18 @@ func New(cfg config.Metrics, nodeID string, docker dockerClient, client pb.Metri
 			client:  client,
 			timeout: cfg.PushTimeout,
 			retry:   cfg.Interval,
-			jitter:  sendJitter,
+			jitter:  func() time.Duration { return sendJitter(cfg.Interval) },
 		},
 		interval: cfg.Interval,
 	}
 }
 
 func (c *Collector) Run(ctx context.Context) error {
+	if _, err := os.Stat(filepath.Join(c.sampler.cgroupRoot, "cgroup.controllers")); err != nil {
+		slog.Warn("resource metrics require a host cgroups v2 mount; "+
+			"check NODE_AGENT_METRICS_CGROUP_ROOT and mount /sys/fs/cgroup:/host/cgroup:ro",
+			slog.String("cgroup_root", c.sampler.cgroupRoot), slog.Any("err", err))
+	}
 	// Replay events since the initial list began to cover the subscribe/list gap.
 	since := time.Now()
 	c.cache.reconcile(ctx)

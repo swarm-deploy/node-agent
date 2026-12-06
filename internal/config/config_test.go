@@ -113,3 +113,21 @@ func TestMetricsConfig(t *testing.T) {
 		})
 	}
 }
+
+func TestMetricsRejectsEmptyRoots(t *testing.T) {
+	for _, key := range []string{"NODE_AGENT_METRICS_PROC_ROOT", "NODE_AGENT_METRICS_CGROUP_ROOT"} {
+		t.Run(key, func(t *testing.T) {
+			cfg := Metrics{Enabled: true, Interval: time.Second, PushTimeout: time.Second,
+				BufferSize: 1, ProcRoot: "/proc", CgroupRoot: "/sys/fs/cgroup"}
+			// The env loader applies defaults to empty variables; test the validator directly.
+			if key == "NODE_AGENT_METRICS_PROC_ROOT" {
+				cfg.ProcRoot = ""
+			} else {
+				cfg.CgroupRoot = ""
+			}
+			if err := cfg.validate("journal:9090"); err == nil || !strings.Contains(err.Error(), key) {
+				t.Fatalf("expected validation error for %s, got %v", key, err)
+			}
+		})
+	}
+}

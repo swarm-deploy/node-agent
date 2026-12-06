@@ -73,13 +73,17 @@ type sender struct {
 	jitter         func() time.Duration
 }
 
-func sendJitter() time.Duration {
-	return rand.N(3*time.Second + 1) //nolint:gosec // Scheduling jitter only.
+func sendJitter(interval time.Duration) time.Duration {
+	const intervalFraction = 4
+	const maxJitter = 3 * time.Second
+	return rand.N(min(maxJitter, interval/intervalFraction) + 1) //nolint:gosec // Scheduling jitter only.
 }
 
 func (s *sender) run(ctx context.Context) {
+	jitter := true
 	for ctx.Err() == nil {
 		if s.queue.oldest() == nil {
+			jitter = true
 			select {
 			case <-ctx.Done():
 				return
@@ -87,10 +91,13 @@ func (s *sender) run(ctx context.Context) {
 			}
 			continue
 		}
-		select {
-		case <-ctx.Done():
-			return
-		case <-time.After(s.jitter()):
+		if jitter {
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(s.jitter()):
+			}
+			jitter = false
 		}
 		batch := s.queue.oldest()
 		err := s.push(ctx, batch, s.timeout)
@@ -111,6 +118,7 @@ func (s *sender) run(ctx context.Context) {
 			return
 		}
 		slog.Warn("failed to push resource metrics", slog.Any("err", err))
+		jitter = true
 		select {
 		case <-ctx.Done():
 			return

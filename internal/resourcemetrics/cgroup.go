@@ -15,8 +15,8 @@ import (
 )
 
 type counters struct {
-	at                                   time.Time
-	usage, throttled, oom, current, peak uint64
+	at                                                time.Time
+	usage, nrPeriods, nrThrottled, oom, current, peak uint64
 }
 
 func readNumber(path string) (uint64, error) {
@@ -57,7 +57,10 @@ func readCounters(root, id string, at time.Time) (counters, error) {
 		return counters{}, err
 	}
 	// The kernel omits throttling counters when the CPU controller is disabled.
-	if c.throttled, err = statValue(cpu, "throttled_usec"); err != nil && !errors.Is(err, errMissingCounter) {
+	if c.nrPeriods, err = statValue(cpu, "nr_periods"); err != nil && !errors.Is(err, errMissingCounter) {
+		return counters{}, err
+	}
+	if c.nrThrottled, err = statValue(cpu, "nr_throttled"); err != nil && !errors.Is(err, errMissingCounter) {
 		return counters{}, err
 	}
 	if c.current, err = readNumber(filepath.Join(dir, "memory.current")); err != nil {
@@ -91,8 +94,12 @@ func sample(id string, meta *containerMeta, prev, now counters) *pb.ContainerSam
 	}
 	usage := delta(now.usage, prev.usage)
 	var ratio float64
-	if usage > 0 {
-		ratio = min(1, float64(delta(now.throttled, prev.throttled))/float64(usage))
+	if periods := delta(now.nrPeriods, prev.nrPeriods); periods > 0 {
+		ratio = min(1, float64(delta(now.nrThrottled, prev.nrThrottled))/float64(periods))
+	}
+	peak := now.current
+	if now.peak > prev.peak {
+		peak = max(now.peak, now.current)
 	}
 	return &pb.ContainerSample{
 		ContainerId:       id,
@@ -103,7 +110,7 @@ func sample(id string, meta *containerMeta, prev, now counters) *pb.ContainerSam
 		CpuCores:          float64(usage) / float64(elapsed),
 		CpuThrottledRatio: ratio,
 		MemCurrentBytes:   now.current,
-		MemPeakBytes:      now.peak,
+		MemPeakBytes:      peak,
 		OomKillsDelta:     uint32(min(delta(now.oom, prev.oom), math.MaxUint32)),
 	}
 }

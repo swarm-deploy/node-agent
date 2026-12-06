@@ -116,10 +116,11 @@ list, lifecycle events, and a reconciliation every five minutes.
 | `NODE_AGENT_METRICS_PUSH_TIMEOUT` | `5s` | Deadline for each regular push |
 
 The first reading establishes a CPU baseline. Each batch carries the collection
-time for both container samples and node headroom. Delivery adds up to three
-seconds of jitter. Pending batches are retried in order. A full buffer evicts
-the oldest batch. If Node Journal rejects a batch as invalid or its five-minute
-bucket has already closed, the agent logs the rejection and continues with the
+time for both container samples and node headroom. Delivery adds jitter of up to
+the smaller of three seconds and one quarter of the collection interval after
+idle periods and before retries. Queued batches drain in order without additional
+jitter between them. A full buffer evicts the oldest batch. If Node Journal rejects
+a batch as invalid or its five-minute bucket has already closed, the agent logs the rejection and continues with the
 next batch. On shutdown the agent attempts one final push of the newest
 pending batch with a three-second deadline.
 

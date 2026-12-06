@@ -35,24 +35,40 @@ type containerMeta struct {
 
 func classify(name string, labels map[string]string) containerMeta {
 	if task := labels["com.docker.swarm.task.id"]; task != "" {
-		slot, err := strconv.ParseUint(labels["com.docker.swarm.task.slot"], 10, 32)
-		if err != nil {
-			slot = 0
-		}
 		return containerMeta{
 			kind:     pb.ContainerKind_SWARM_TASK,
 			workload: labels["com.docker.swarm.service.name"],
 			task:     task,
-			slot:     uint32(slot),
+			slot:     swarmSlot(labels),
 		}
 	}
 	if service := labels["com.docker.compose.service"]; service != "" {
+		workload := service
+		if project := labels["com.docker.compose.project"]; project != "" {
+			workload = project + "_" + service
+		}
 		return containerMeta{
 			kind:     pb.ContainerKind_COMPOSE,
-			workload: labels["com.docker.compose.project"] + "_" + service,
+			workload: workload,
 		}
 	}
 	return containerMeta{kind: pb.ContainerKind_STANDALONE, workload: strings.TrimPrefix(name, "/")}
+}
+
+func swarmSlot(labels map[string]string) uint32 {
+	name, ok := strings.CutPrefix(labels["com.docker.swarm.task.name"], labels["com.docker.swarm.service.name"]+".")
+	if !ok {
+		return 0
+	}
+	slot, ok := strings.CutSuffix(name, "."+labels["com.docker.swarm.task.id"])
+	if !ok || slot == labels["com.docker.swarm.node.id"] {
+		return 0
+	}
+	n, err := strconv.ParseUint(slot, 10, 32)
+	if err != nil {
+		return 0
+	}
+	return uint32(n)
 }
 
 type containerCache struct {

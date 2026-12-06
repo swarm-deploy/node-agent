@@ -104,11 +104,11 @@ func (s *sampler) headroom() (*pb.NodeHeadroom, error) {
 		return nil, err
 	}
 	prev := s.cpu
-	s.cpu = now
 	total, available, err := readMemory(s.procRoot)
 	if err != nil {
 		return nil, err
 	}
+	s.cpu = now
 
 	return &pb.NodeHeadroom{
 		TotalCpuCores:     float64(now.cores),

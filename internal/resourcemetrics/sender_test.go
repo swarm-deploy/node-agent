@@ -3,6 +3,7 @@ package resourcemetrics
 import (
 	"context"
 	"net"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -164,4 +165,118 @@ func TestShutdownPushesLatestOnce(t *testing.T) {
 			t.Fatal("shutdown exceeded deadline")
 		}
 	})
+}
+
+func TestSenderDrainsWithoutRepeatedJitter(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		code    codes.Code
+		retries int
+	}{
+		{"healthy", codes.OK, 0},
+		{"invalid batch", codes.InvalidArgument, 0},
+		{"closed bucket", codes.FailedPrecondition, 0},
+		{"recovery", codes.Unavailable, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				checkSenderDrain(t, tc.code, tc.retries)
+			})
+		})
+	}
+}
+
+func checkSenderDrain(t *testing.T, code codes.Code, retries int) {
+	t.Helper()
+	const delay = 250 * time.Millisecond
+	const retry = time.Second
+	q := newQueue(40)
+	var batches []*pb.PushMetricsBatchRequest
+	for range 40 {
+		batch := &pb.PushMetricsBatchRequest{}
+		batches = append(batches, batch)
+		q.add(batch)
+	}
+	type sentBatch struct {
+		batch *pb.PushMetricsBatchRequest
+		at    time.Time
+	}
+	sent := make(chan sentBatch, 50)
+	attempts := 0
+	var jitterCalls atomic.Int32
+	s := sender{
+		queue: q, timeout: time.Second, retry: retry,
+		jitter: func() time.Duration { jitterCalls.Add(1); return delay },
+		client: pushFunc(func(_ context.Context, b *pb.PushMetricsBatchRequest) (*pb.PushMetricsBatchResponse, error) {
+			sent <- sentBatch{batch: b, at: time.Now()}
+			attempts++
+			if attempts == 1 {
+				return nil, status.Error(code, "first attempt")
+			}
+			return &pb.PushMetricsBatchResponse{}, nil
+		}),
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	start := time.Now()
+	go s.run(ctx)
+	synctest.Wait()
+	if len(sent) != 0 || int(jitterCalls.Load()) != 1 {
+		t.Fatal("expected initial jitter before sending", len(sent), jitterCalls.Load())
+	}
+	time.Sleep(delay)
+	synctest.Wait()
+	if retries > 0 {
+		time.Sleep(retry + delay)
+		synctest.Wait()
+	}
+	if len(sent) != len(batches)+retries || int(jitterCalls.Load()) != 1+retries || q.oldest() != nil {
+		t.Fatal("queue did not drain immediately", len(sent), jitterCalls.Load())
+	}
+	finishedAt := start.Add(delay + time.Duration(retries)*(retry+delay))
+	if retries > 0 {
+		first := <-sent
+		if first.batch != batches[0] || !first.at.Equal(start.Add(delay)) {
+			t.Fatal("unexpected first attempt", first)
+		}
+	}
+	for i, batch := range batches {
+		got := <-sent
+		if got.batch != batch || !got.at.Equal(finishedAt) {
+			t.Fatal("batch order or drain time", i, got.at)
+		}
+	}
+	// After the queue becomes empty, the next batch should incur jitter again.
+	time.Sleep(time.Second)
+	q.add(&pb.PushMetricsBatchRequest{})
+	synctest.Wait()
+	if len(sent) != 0 || int(jitterCalls.Load()) != 2+retries {
+		t.Fatal("expected jitter after idle", len(sent), jitterCalls.Load())
+	}
+	time.Sleep(delay)
+	synctest.Wait()
+	if q.oldest() != nil || len(sent) != 1 {
+		t.Fatal("batch after idle was not sent")
+	}
+}
+
+func TestCollectorJitterBound(t *testing.T) {
+	for _, tc := range []struct {
+		interval, maxJitter time.Duration
+	}{
+		{time.Nanosecond, 0},
+		{time.Millisecond, 250 * time.Microsecond},
+		{time.Second, 250 * time.Millisecond},
+		{3 * time.Second, 750 * time.Millisecond},
+		{15 * time.Second, 3 * time.Second},
+	} {
+		t.Run(tc.interval.String(), func(t *testing.T) {
+			c := New(config.Metrics{Interval: tc.interval, BufferSize: 1}, "node", &fakeDocker{}, nil)
+			for range 100 {
+				if got := c.sender.jitter(); got < 0 || got > tc.maxJitter {
+					t.Fatalf("jitter %s outside [0, %s]", got, tc.maxJitter)
+				}
+			}
+		})
+	}
 }
