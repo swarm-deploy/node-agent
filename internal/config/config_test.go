@@ -79,3 +79,37 @@ func TestLoadRejectsNegativeCleanerImageUnusedGracePeriod(t *testing.T) {
 		t.Fatalf("Load() error = %q, want environment variable name", err)
 	}
 }
+
+func TestMetricsConfig(t *testing.T) {
+	cfg, err := Load()
+	want := Metrics{
+		Interval:    15 * time.Second,
+		ProcRoot:    "/proc",
+		CgroupRoot:  "/sys/fs/cgroup",
+		BufferSize:  40,
+		PushTimeout: 5 * time.Second,
+	}
+	if err != nil || cfg.Metrics != want {
+		t.Fatalf("defaults: %+v, %v", cfg.Metrics, err)
+	}
+	t.Setenv("NODE_AGENT_METRICS_ENABLED", "true")
+	if _, err = Load(); err == nil {
+		t.Fatal("enabled metrics require a journal endpoint")
+	}
+	t.Setenv("NODE_AGENT_JOURNAL_ENDPOINT", "journal:9090")
+	t.Setenv("NODE_AGENT_METRICS_PROC_ROOT", "/host/proc")
+	t.Setenv("NODE_AGENT_METRICS_CGROUP_ROOT", "/host/cgroup")
+	cfg, err = Load()
+	if err != nil || !cfg.Metrics.Enabled || cfg.Metrics.ProcRoot != "/host/proc" ||
+		cfg.Metrics.CgroupRoot != "/host/cgroup" {
+		t.Fatal(cfg.Metrics, err)
+	}
+	for _, key := range []string{"BUFFER_SIZE", "INTERVAL", "PUSH_TIMEOUT"} {
+		t.Run(key, func(t *testing.T) {
+			t.Setenv("NODE_AGENT_METRICS_"+key, "0")
+			if _, loadErr := Load(); loadErr == nil || !strings.Contains(loadErr.Error(), key) {
+				t.Fatal(loadErr)
+			}
+		})
+	}
+}

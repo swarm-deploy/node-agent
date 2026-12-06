@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"net/http"
 	"os"
+	"sync"
 	"time"
 
 	"github.com/artarts36/go-entrypoint"
@@ -17,6 +18,8 @@ import (
 	"github.com/swarm-deploy/node-agent/internal/config"
 	"github.com/swarm-deploy/node-agent/internal/journal"
 	"github.com/swarm-deploy/node-agent/internal/metrics"
+	"github.com/swarm-deploy/node-agent/internal/resourcemetrics"
+	metricspb "github.com/swarm-deploy/node-journal/pkg/grpc-api/nodejournal/metrics/v1"
 	pb "github.com/swarm-deploy/node-journal/pkg/grpc-api/nodejournal/v1"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
@@ -85,24 +88,41 @@ func main() {
 		})
 	}
 
-	journalEntrypoints, journalConnection, journalSpool, err := setupJournal(cfg.Journal, dockerClient)
+	journalEntrypoints, journalConnection, journalSpool, err := setupJournal(
+		cfg.Journal,
+		cfg.Metrics,
+		dockerClient,
+	)
 	if err != nil {
 		slog.Error("failed to initialize node-journal integration", slog.Any("err", err))
 		closeDockerClient(dockerClient)
 		os.Exit(1)
 	}
-	entrypoints = append(entrypoints, journalEntrypoints...)
+	// The entrypoint runner returns immediately after cancelling on SIGTERM.
+	var journalWorkers sync.WaitGroup
+	for _, worker := range journalEntrypoints {
+		journalWorkers.Add(1)
+		entrypoints = append(entrypoints, entrypoint.Entrypoint{
+			Name: worker.Name,
+			Run: func(ctx context.Context) error {
+				defer journalWorkers.Done()
+				return worker.Run(ctx)
+			},
+		})
+	}
 
 	err = entrypoint.Run(entrypoints)
 	if err != nil {
 		slog.Error("[main] failed to run entrypoints", slog.Any("err", err))
 	}
+	journalWorkers.Wait()
 	closeJournal(journalConnection, journalSpool)
 	closeDockerClient(dockerClient)
 }
 
 func setupJournal(
 	cfg config.Journal,
+	metricsCfg config.Metrics,
 	dockerClient *client.Client,
 ) ([]entrypoint.Entrypoint, *grpc.ClientConn, *journal.Spool, error) {
 	if cfg.Endpoint == "" {
@@ -149,10 +169,20 @@ func setupJournal(
 		cfg.RequestTimeout,
 		journalMetrics,
 	)
-	return []entrypoint.Entrypoint{
+	entries := []entrypoint.Entrypoint{
 		{Name: "journal-collector", Run: collector.Run},
 		{Name: "journal-sender", Run: sender.Run},
-	}, connection, spool, nil
+	}
+	if metricsCfg.Enabled {
+		resources := resourcemetrics.New(
+			metricsCfg,
+			dockerInfo.Swarm.NodeID,
+			dockerClient,
+			metricspb.NewMetricsIngestServiceClient(connection),
+		)
+		entries = append(entries, entrypoint.Entrypoint{Name: "resource-metrics", Run: resources.Run})
+	}
+	return entries, connection, spool, nil
 }
 
 func closeJournal(connection *grpc.ClientConn, spool *journal.Spool) {
