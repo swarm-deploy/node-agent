@@ -6,6 +6,7 @@ Node Agent for Docker Swarm nodes.
 
 - Clean unused containers and images on a schedule (configure with `NODE_AGENT_CLEANER_INTERVAL`, default `4h`; set to `0` to disable)
 - Collect volume usage metrics
+- Send container resource usage and node headroom to Node Journal
 - Persist important Docker events locally and deliver them to Node Journal
 
 On Docker Engine 28 and later (API `1.48` and later), Node Agent removes an
@@ -96,19 +97,54 @@ agent reduces multi-event batches and retries with backoff; rejected events stay
 in the spool. If the local spool reaches its configured limit, collection pauses
 until delivery frees space and records `collector/spool_overflow` before resuming.
 
+## Container metrics and node headroom
+
+Set `NODE_AGENT_METRICS_ENABLED=true` and configure `NODE_AGENT_JOURNAL_ENDPOINT`
+to send resource metrics under the same Swarm node ID as Docker events. This
+requires Linux cgroups v2 and Node Journal with the v0.2.0 metrics API.
+The agent reads CPU, memory, and OOM counters directly from cgroups. Docker
+supplies container names and Swarm or Compose labels through a running-container
+list, lifecycle events, and a reconciliation every five minutes.
+
+| Environment variable | Default | Description |
+| --- | --- | --- |
+| `NODE_AGENT_METRICS_ENABLED` | `false` | Enable resource collection and delivery |
+| `NODE_AGENT_METRICS_INTERVAL` | `15s` | Time between measurements |
+| `NODE_AGENT_METRICS_CGROUP_ROOT` | `/sys/fs/cgroup` | Host cgroup v2 mount |
+| `NODE_AGENT_METRICS_PROC_ROOT` | `/proc` | Host procfs mount |
+| `NODE_AGENT_METRICS_BUFFER_SIZE` | `40` | Maximum pending batches in memory |
+| `NODE_AGENT_METRICS_PUSH_TIMEOUT` | `5s` | Deadline for each regular push |
+
+The first reading establishes a CPU baseline. Each batch carries the collection
+time for both container samples and node headroom. Delivery adds jitter of up to
+the smaller of three seconds and one quarter of the collection interval after
+idle periods and before retries. Queued batches drain in order without additional
+jitter between them. A full buffer evicts the oldest batch. If Node Journal rejects
+a batch as invalid or its five-minute bucket has already closed, the agent logs the rejection and continues with the
+next batch. On shutdown the agent attempts one final push of the newest
+pending batch with a three-second deadline.
+
 ## Run
+
+Set `NODE_AGENT_VERSION` to an image tag that includes resource collection.
 
 ```yaml
 services:
   node-agent:
-    image: swarmdeployorg/node-agent:0.1.0
+    image: swarmdeployorg/node-agent:${NODE_AGENT_VERSION}
     environment:
       DOCKER_HOST: "unix:///var/run/docker.sock"
       NODE_AGENT_JOURNAL_ENDPOINT: "node-journal:9090"
       NODE_AGENT_JOURNAL_SPOOL_PATH: "/data/journal-spool.db"
+      NODE_AGENT_METRICS_ENABLED: "true"
+      NODE_AGENT_METRICS_INTERVAL: "15s"
+      NODE_AGENT_METRICS_CGROUP_ROOT: "/host/cgroup"
+      NODE_AGENT_METRICS_PROC_ROOT: "/host/proc"
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock:ro
       - /var/lib/swarm-deploy/node-agent:/data
+      - /sys/fs/cgroup:/host/cgroup:ro
+      - /proc:/host/proc:ro
     restart: unless-stopped
     deploy:
       mode: global

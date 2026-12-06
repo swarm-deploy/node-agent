@@ -10,11 +10,40 @@ import (
 type Config struct {
 	Cleaner Cleaner `envPrefix:"CLEANER_"`
 	Journal Journal `envPrefix:"JOURNAL_"`
+	Metrics Metrics `envPrefix:"METRICS_"`
 }
 
 type Cleaner struct {
 	Interval               time.Duration `env:"INTERVAL" envDefault:"4h"`
 	ImageUnusedGracePeriod time.Duration `env:"IMAGE_UNUSED_GRACE_PERIOD" envDefault:"24h"`
+}
+
+type Metrics struct {
+	Enabled     bool          `env:"ENABLED" envDefault:"false"`
+	Interval    time.Duration `env:"INTERVAL" envDefault:"15s"`
+	CgroupRoot  string        `env:"CGROUP_ROOT" envDefault:"/sys/fs/cgroup"`
+	ProcRoot    string        `env:"PROC_ROOT" envDefault:"/proc"`
+	BufferSize  int           `env:"BUFFER_SIZE" envDefault:"40"`
+	PushTimeout time.Duration `env:"PUSH_TIMEOUT" envDefault:"5s"`
+}
+
+func (m Metrics) validate(endpoint string) error {
+	if !m.Enabled {
+		return nil
+	}
+	switch {
+	case endpoint == "":
+		return fmt.Errorf("NODE_AGENT_METRICS_ENABLED requires NODE_AGENT_JOURNAL_ENDPOINT")
+	case m.Interval <= 0:
+		return fmt.Errorf("NODE_AGENT_METRICS_INTERVAL must be positive")
+	case m.BufferSize <= 0:
+		return fmt.Errorf("NODE_AGENT_METRICS_BUFFER_SIZE must be positive")
+	case m.PushTimeout <= 0:
+		return fmt.Errorf("NODE_AGENT_METRICS_PUSH_TIMEOUT must be positive")
+	case m.ProcRoot == "" || m.CgroupRoot == "":
+		return fmt.Errorf("NODE_AGENT_METRICS_PROC_ROOT and NODE_AGENT_METRICS_CGROUP_ROOT must not be empty")
+	}
+	return nil
 }
 
 type Journal struct {
@@ -38,6 +67,9 @@ func Load() (Config, error) {
 			"NODE_AGENT_CLEANER_IMAGE_UNUSED_GRACE_PERIOD must not be negative: %s",
 			cfg.Cleaner.ImageUnusedGracePeriod,
 		)
+	}
+	if err = cfg.Metrics.validate(cfg.Journal.Endpoint); err != nil {
+		return Config{}, err
 	}
 	if cfg.Journal.Endpoint == "" {
 		return cfg, nil
