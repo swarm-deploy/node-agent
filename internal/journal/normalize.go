@@ -3,6 +3,7 @@ package journal
 import (
 	"crypto/sha256"
 	"encoding/binary"
+	"encoding/hex"
 	"errors"
 	"hash"
 	"sort"
@@ -23,6 +24,8 @@ const (
 	taskNameLabel    = "com.docker.swarm.task.name"
 	actionCreate     = "create"
 	actionDestroy    = "destroy"
+	actionRemove     = "remove"
+	actionUpdate     = "update"
 )
 
 var errIgnoredEvent = errors.New("docker event is not journaled")
@@ -67,6 +70,11 @@ func Normalize(message events.Message) (*pb.IncomingEvent, []byte, error) {
 				event.ExitCode = &parsed
 			}
 		}
+	case events.ServiceEventType:
+		if event.Scope != "swarm" || event.ActorId == "" {
+			return nil, fingerprint, errors.New("swarm service event requires swarm scope and a service ID")
+		}
+		event.ServiceName = event.ActorName
 	case events.NetworkEventType:
 		event.ContainerId = actorAttributes["container"]
 	case events.ImageEventType:
@@ -76,7 +84,21 @@ func Normalize(message events.Message) (*pb.IncomingEvent, []byte, error) {
 	if err := validateNormalized(event); err != nil {
 		return nil, fingerprint, err
 	}
+	sourceID := sourceEventID(event, fingerprint)
+	event.SourceEventId = &sourceID
 	return event, fingerprint, nil
+}
+
+func sourceEventID(event *pb.IncomingEvent, fingerprint []byte) string {
+	if event.ObjectType == string(events.ServiceEventType) && event.Action == actionRemove {
+		// A service ID is removed only once. Managers can observe it at different times.
+		h := sha256.New()
+		for _, field := range []string{event.Source, event.Scope, event.ObjectType, event.Action, event.ActorId} {
+			writeHashString(h, field)
+		}
+		return hex.EncodeToString(h.Sum(nil))
+	}
+	return hex.EncodeToString(fingerprint)
 }
 
 func dockerEventFingerprint(message events.Message) []byte {
@@ -139,18 +161,41 @@ func normalizedAction(
 		}
 	case events.ImageEventType:
 		switch action {
-		case "pull", "delete", "remove", "prune", "tag", "untag":
+		case "pull", "delete", actionRemove, "prune", "tag", "untag":
 			return action, attributes, true
+		}
+	case events.ServiceEventType:
+		switch action {
+		case actionCreate, actionRemove:
+			return action, attributes, true
+		case actionUpdate:
+			return action, serviceUpdateAttributes(source), true
 		}
 	case events.BuilderEventType,
 		events.ConfigEventType,
 		events.NodeEventType,
 		events.PluginEventType,
-		events.SecretEventType,
-		events.ServiceEventType:
+		events.SecretEventType:
 		return "", nil, false
 	}
 	return "", nil, false
+}
+
+func serviceUpdateAttributes(source map[string]string) map[string]string {
+	attributes := map[string]string{}
+	for _, side := range []string{"old", "new"} {
+		if image := source["image."+side]; image != "" && validNormalizedString(image) {
+			attributes["image_"+side] = image
+		}
+		if replicas, err := strconv.ParseUint(source["replicas."+side], 10, 64); err == nil {
+			attributes["replicas_"+side] = strconv.FormatUint(replicas, 10)
+		}
+		switch state := source["updatestate."+side]; state {
+		case "updating", "paused", "completed", "rollback_started", "rollback_paused", "rollback_completed":
+			attributes["update_state_"+side] = state
+		}
+	}
+	return attributes
 }
 
 func normalizedContainerAction(action string, source map[string]string) (string, map[string]string, bool) {
