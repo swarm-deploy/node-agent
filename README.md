@@ -77,9 +77,41 @@ removes any events that have not yet been delivered.
 | `NODE_AGENT_JOURNAL_REQUEST_TIMEOUT` | `10s` | Timeout for one gRPC request |
 
 The collector journals selected container lifecycle and health events, network
-and volume lifecycle events, selected image events, and daemon reloads. It never
+and volume lifecycle events, selected image events, daemon reloads, and Swarm
+service creation, update and removal. It never
 forwards raw Docker event payloads, arbitrary labels, or exec commands. Standard
 Swarm labels are used only to populate stack, service, and task fields.
+
+### Swarm service events
+
+Deploy a Node Journal server supporting the `v0.2.1` ingestion contract before
+upgrading agents that send service events. Each manager spools its own
+observations of `service/create`, `service/update` and `service/remove` with
+`scope=swarm`. The Docker service ID becomes `actor_id`, and the Docker
+`name` attribute supplies both `actor_name` and `service_name`.
+
+Only updates carry diff attributes. Each valid old or new value is optional.
+
+| Docker keys | Journal keys | Accepted values |
+| --- | --- | --- |
+| `image.old`, `image.new` | `image_old`, `image_new` | Nonempty UTF-8 image references up to 4096 bytes |
+| `replicas.old`, `replicas.new` | `replicas_old`, `replicas_new` | Nonnegative decimal integers in the uint64 range |
+| `updatestate.old`, `updatestate.new` | `update_state_old`, `update_state_new` | `updating`, `paused`, `completed`, `rollback_started`, `rollback_paused`, `rollback_completed` |
+
+Every newly collected Docker event carries a lowercase hex SHA-256
+`source_event_id`. For **service/remove**, the hash inputs in order are
+`source` (`docker_events`), `scope`, `object_type`, `action` and the Docker
+service ID. Each UTF-8 string is prefixed by its byte length as an eight-byte
+big-endian integer. Managers observing different timestamps or attributes for
+the same removal produce the same ID. Recreating a service gives it a new Docker ID.
+
+**Service/create, service/update and other Docker events** use the existing
+Docker fingerprint. It covers type, action, actor ID, scope, both Docker time
+fields, and every actor attribute ordered by key. Each manager assigns its own
+producer sequence. Node Journal stores the first record for a source ID, counts
+later deliveries as deduplicated and acknowledges each producer's sequence.
+Retention releases the ID with the journal row. The local spool still uses the
+full Docker fingerprint for replay and checkpointing, including for removals.
 
 Collection uses one Docker subscription for retained history and live events.
 On initial startup, collection includes Docker's currently retained events.
