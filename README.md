@@ -77,10 +77,46 @@ removes any events that have not yet been delivered.
 | `NODE_AGENT_JOURNAL_REQUEST_TIMEOUT` | `10s` | Timeout for one gRPC request |
 
 The collector journals selected container lifecycle and health events, network
-and volume lifecycle events, selected image events, daemon reloads, and Swarm
-service creation, update and removal. It never
+and volume lifecycle events, selected image events, daemon reloads, Swarm
+service creation, update and removal, and Swarm node connectivity and removal. It never
 forwards raw Docker event payloads, arbitrary labels, or exec commands. Standard
 Swarm labels are used only to populate stack, service, and task fields.
+
+### Swarm node events
+
+The existing Docker collector processes manager-observed node events through the
+same replay, durable spool and sender pipeline as container and service events.
+There is no separate node subscription, NodeList polling or persisted node snapshot.
+
+| Docker event | Journal action | Attributes |
+| --- | --- | --- |
+| `node/update`, `ready` to `unknown`, `down` or `disconnected` | `disconnected` | `previous_status=ready`, `status=<new state>` |
+| `node/update`, `unknown`, `down` or `disconnected` to `ready` | `connected` | `previous_status=<old state>`, `status=ready` |
+| `node/remove` | `removed` | None |
+
+Other node updates and node creation do not create connectivity records. Removal
+is not interpreted as disconnection and does not synthesize a `missing` status.
+The normalized envelope uses `scope=swarm`, `object_type=node`, Docker node ID in
+`actor_id`, and the Docker `name` attribute in `actor_name`. Connectivity payloads
+contain exactly `previous_status` and `status`, taken from `state.old/state.new`.
+Raw attributes, labels and manager-local metadata are not forwarded.
+
+Each record retains its own Docker timestamp, including when a disconnect and
+recovery are replayed together after a spool overflow or restart. Events outside
+Docker's retained history cannot be reconstructed; existing gap/overflow reporting
+continues to apply. No current snapshot is presented as historical evidence.
+
+Node source IDs hash length-prefixed `source`, `scope`, `object_type`, normalized
+`action` and `actor_id`. Connectivity IDs additionally include the source timestamp
+as decimal Unix nanoseconds, `previous_status`, and `status`, in that order. Names,
+object versions and unrelated attributes do not affect identity. Removal IDs omit
+the timestamp because a Docker node ID is removed only once. The existing full
+Docker fingerprint still handles local replay and checkpointing.
+
+Node Journal attributes node records to the affected node in `Event.node_id`, so
+node filters find both disconnects and recoveries. `producer_id` and `GetProducer`
+identify the observing manager. Deploy a Node Journal version supporting this
+contract (node-journal PR #9) before upgrading agents.
 
 ### Swarm service events
 
@@ -105,7 +141,7 @@ service ID. Each UTF-8 string is prefixed by its byte length as an eight-byte
 big-endian integer. Managers observing different timestamps or attributes for
 the same removal produce the same ID. Recreating a service gives it a new Docker ID.
 
-**Service/create, service/update and other Docker events** use the existing
+**Service/create, service/update and non-node Docker events** use the existing
 Docker fingerprint. It covers type, action, actor ID, scope, both Docker time
 fields, and every actor attribute ordered by key. Each manager assigns its own
 producer sequence. Node Journal stores the first record for a source ID, counts

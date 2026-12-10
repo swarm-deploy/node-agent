@@ -18,14 +18,15 @@ import (
 )
 
 const (
-	stackNameLabel   = "com.docker.stack.namespace"
-	serviceNameLabel = "com.docker.swarm.service.name"
-	taskIDLabel      = "com.docker.swarm.task.id"
-	taskNameLabel    = "com.docker.swarm.task.name"
-	actionCreate     = "create"
-	actionDestroy    = "destroy"
-	actionRemove     = "remove"
-	actionUpdate     = "update"
+	stackNameLabel     = "com.docker.stack.namespace"
+	serviceNameLabel   = "com.docker.swarm.service.name"
+	taskIDLabel        = "com.docker.swarm.task.id"
+	taskNameLabel      = "com.docker.swarm.task.name"
+	actionCreate       = "create"
+	actionDestroy      = "destroy"
+	actionRemove       = "remove"
+	actionUpdate       = "update"
+	dockerEventsSource = "docker_events"
 )
 
 var errIgnoredEvent = errors.New("docker event is not journaled")
@@ -43,7 +44,7 @@ func Normalize(message events.Message) (*pb.IncomingEvent, []byte, error) {
 	actorAttributes := message.Actor.Attributes
 	event := &pb.IncomingEvent{
 		OccurredAt: timestamppb.New(occurredAt),
-		Source:     "docker_events",
+		Source:     dockerEventsSource,
 		Scope:      message.Scope,
 		ObjectType: string(message.Type),
 		Action:     action,
@@ -75,6 +76,10 @@ func Normalize(message events.Message) (*pb.IncomingEvent, []byte, error) {
 			return nil, fingerprint, errors.New("swarm service event requires swarm scope and a service ID")
 		}
 		event.ServiceName = event.ActorName
+	case events.NodeEventType:
+		if event.Scope != "swarm" || strings.TrimSpace(event.ActorId) == "" {
+			return nil, fingerprint, errors.New("swarm node event requires swarm scope and a node ID")
+		}
 	case events.NetworkEventType:
 		event.ContainerId = actorAttributes["container"]
 	case events.ImageEventType:
@@ -90,6 +95,9 @@ func Normalize(message events.Message) (*pb.IncomingEvent, []byte, error) {
 }
 
 func sourceEventID(event *pb.IncomingEvent, fingerprint []byte) string {
+	if event.ObjectType == string(events.NodeEventType) {
+		return nodeSourceEventID(event)
+	}
 	if event.ObjectType == string(events.ServiceEventType) && event.Action == actionRemove {
 		// A service ID is removed only once. Managers can observe it at different times.
 		h := sha256.New()
@@ -131,7 +139,7 @@ func writeHashString(h hash.Hash, value string) {
 func CollectorEvent(action string, occurredAt time.Time) *pb.IncomingEvent {
 	return &pb.IncomingEvent{
 		OccurredAt: timestamppb.New(occurredAt.UTC()),
-		Source:     "docker_events",
+		Source:     dockerEventsSource,
 		Scope:      "local",
 		ObjectType: "collector",
 		Action:     action,
@@ -171,9 +179,10 @@ func normalizedAction(
 		case actionUpdate:
 			return action, serviceUpdateAttributes(source), true
 		}
+	case events.NodeEventType:
+		return normalizedNodeAction(action, source)
 	case events.BuilderEventType,
 		events.ConfigEventType,
-		events.NodeEventType,
 		events.PluginEventType,
 		events.SecretEventType:
 		return "", nil, false

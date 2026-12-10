@@ -54,11 +54,14 @@ jobs:
       - name: Run tests
         run: go test ./...
 
-      - name: Test cross-manager delivery against Node Journal v0.2.1
+      - name: Test service and node delivery across managers
         env:
           NODE_JOURNAL_TEST_ENDPOINT: "127.0.0.1:19090"
         run: |
-          git clone --quiet --depth 1 --branch pkg/grpc-api/v0.2.1 https://github.com/swarm-deploy/node-journal.git "$RUNNER_TEMP/node-journal"
+          # Node Journal node connectivity/removal contract (PR #9).
+          git init --quiet "$RUNNER_TEMP/node-journal"
+          git -C "$RUNNER_TEMP/node-journal" fetch --quiet --depth 1 https://github.com/swarm-deploy/node-journal.git c1224d70f372ccd86dcda4194f10b9f941b81a73
+          git -C "$RUNNER_TEMP/node-journal" checkout --quiet --detach FETCH_HEAD
           (cd "$RUNNER_TEMP/node-journal" && go build -o "$RUNNER_TEMP/journal-server" ./cmd/node-journal)
           cat > "$RUNNER_TEMP/journal.yaml" <<EOF
           grpc:
@@ -73,4 +76,4 @@ jobs:
           "$RUNNER_TEMP/journal-server" -config "$RUNNER_TEMP/journal.yaml" &
           journal_pid=$!
           trap 'kill "$journal_pid"' EXIT
-          go test -count=1 -v -run '^TestServiceDeliveryAcrossManagers$' ./internal/journal
+          go test -count=1 -v -run '^Test(Service|Node)DeliveryAcrossManagers$' ./internal/journal
