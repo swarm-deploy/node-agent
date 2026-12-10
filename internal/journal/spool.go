@@ -2,7 +2,6 @@ package journal
 
 import (
 	"encoding/binary"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -37,7 +36,6 @@ var (
 	acknowledgedSequenceKey  = []byte("acknowledged_sequence")
 	pendingBytesKey          = []byte("pending_bytes")
 	cursorTimeKey            = []byte("cursor_time_nanos")
-	nodeSnapshotKey          = []byte("node_snapshot")
 )
 
 type Spool struct {
@@ -144,91 +142,49 @@ func (s *Spool) AdvanceDockerCursor(at time.Time, fingerprint []byte) error {
 	})
 }
 
+//nolint:gocognit // The transaction deliberately keeps event, sequence, byte count, and cursor updates atomic.
 func (s *Spool) append(event *pb.IncomingEvent, cursorTime int64, fingerprint []byte, updateCursor bool) (bool, error) {
 	inserted := false
 	err := s.db.Update(func(tx *bolt.Tx) error {
-		var appendErr error
-		inserted, appendErr = s.appendTx(tx, event, cursorTime, fingerprint, updateCursor)
-		return appendErr
-	})
-	return inserted, err
-}
-
-func (s *Spool) appendTx(
-	tx *bolt.Tx,
-	event *pb.IncomingEvent,
-	cursorTime int64,
-	fingerprint []byte,
-	updateCursor bool,
-) (bool, error) {
-	meta := tx.Bucket(metaBucket)
-	if updateCursor && tx.Bucket(dockerFingerprintsBucket).Get(fingerprint) != nil {
-		return false, nil
-	}
-
-	sequence := getUint64(meta, nextSequenceKey)
-	if sequence == 0 {
-		sequence = 1
-	}
-	copyEvent := &pb.IncomingEvent{}
-	proto.Merge(copyEvent, event)
-	copyEvent.Sequence = sequence
-	payload, err := proto.MarshalOptions{Deterministic: true}.Marshal(copyEvent)
-	if err != nil {
-		return false, fmt.Errorf("marshal journal event: %w", err)
-	}
-	pendingBytes := getUint64(meta, pendingBytesKey)
-	if pendingBytes >= s.maxBytes || uint64(len(payload)) > s.maxBytes-pendingBytes {
-		return false, ErrSpoolFull
-	}
-	if err = tx.Bucket(eventsBucket).Put(sequenceKey(sequence), payload); err != nil {
-		return false, err
-	}
-	if err = putUint64(meta, nextSequenceKey, sequence+1); err != nil {
-		return false, err
-	}
-	if err = putUint64(meta, pendingBytesKey, pendingBytes+uint64(len(payload))); err != nil {
-		return false, err
-	}
-	if updateCursor {
-		if err = advanceCursor(tx, cursorTime, fingerprint); err != nil {
-			return false, err
-		}
-	}
-	return true, nil
-}
-
-func (s *Spool) nodeSnapshot() ([]nodeState, error) {
-	var snapshot []nodeState
-	err := s.db.View(func(tx *bolt.Tx) error {
-		payload := tx.Bucket(metaBucket).Get(nodeSnapshotKey)
-		if payload == nil {
+		meta := tx.Bucket(metaBucket)
+		if updateCursor && tx.Bucket(dockerFingerprintsBucket).Get(fingerprint) != nil {
 			return nil
 		}
-		return json.Unmarshal(payload, &snapshot)
-	})
-	return snapshot, err
-}
 
-// commitNodeSnapshot atomically records transitions and the snapshot that produced them.
-// A retry therefore cannot append the same observed transition twice.
-func (s *Spool) commitNodeSnapshot(snapshot []nodeState, nodeEvents []*pb.IncomingEvent) error {
-	payload, err := json.Marshal(snapshot)
-	if err != nil {
-		return fmt.Errorf("marshal node snapshot: %w", err)
-	}
-	err = s.db.Update(func(tx *bolt.Tx) error {
-		for _, event := range nodeEvents {
-			if _, appendErr := s.appendTx(tx, event, 0, nil, false); appendErr != nil {
-				return appendErr
+		sequence := getUint64(meta, nextSequenceKey)
+		if sequence == 0 {
+			sequence = 1
+		}
+		copyEvent := &pb.IncomingEvent{}
+		proto.Merge(copyEvent, event)
+		copyEvent.Sequence = sequence
+		payload, marshalErr := proto.MarshalOptions{Deterministic: true}.Marshal(copyEvent)
+		if marshalErr != nil {
+			return fmt.Errorf("marshal journal event: %w", marshalErr)
+		}
+		pendingBytes := getUint64(meta, pendingBytesKey)
+		if pendingBytes >= s.maxBytes || uint64(len(payload)) > s.maxBytes-pendingBytes {
+			return ErrSpoolFull
+		}
+		if putErr := tx.Bucket(eventsBucket).Put(sequenceKey(sequence), payload); putErr != nil {
+			return putErr
+		}
+		if putErr := putUint64(meta, nextSequenceKey, sequence+1); putErr != nil {
+			return putErr
+		}
+		if putErr := putUint64(meta, pendingBytesKey, pendingBytes+uint64(len(payload))); putErr != nil {
+			return putErr
+		}
+
+		if updateCursor {
+			if putErr := advanceCursor(tx, cursorTime, fingerprint); putErr != nil {
+				return putErr
 			}
 		}
-		return tx.Bucket(metaBucket).Put(nodeSnapshotKey, payload)
+		inserted = true
+		return nil
 	})
-	if err == nil && len(nodeEvents) > 0 {
-		s.signalChanged()
-	}
-	return err
+	return inserted, err
 }
 
 func (s *Spool) CursorTime() (time.Time, error) {

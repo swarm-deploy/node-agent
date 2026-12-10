@@ -76,6 +76,10 @@ func Normalize(message events.Message) (*pb.IncomingEvent, []byte, error) {
 			return nil, fingerprint, errors.New("swarm service event requires swarm scope and a service ID")
 		}
 		event.ServiceName = event.ActorName
+	case events.NodeEventType:
+		if event.Scope != "swarm" || strings.TrimSpace(event.ActorId) == "" {
+			return nil, fingerprint, errors.New("swarm node event requires swarm scope and a node ID")
+		}
 	case events.NetworkEventType:
 		event.ContainerId = actorAttributes["container"]
 	case events.ImageEventType:
@@ -91,6 +95,9 @@ func Normalize(message events.Message) (*pb.IncomingEvent, []byte, error) {
 }
 
 func sourceEventID(event *pb.IncomingEvent, fingerprint []byte) string {
+	if event.ObjectType == string(events.NodeEventType) {
+		return nodeSourceEventID(event)
+	}
 	if event.ObjectType == string(events.ServiceEventType) && event.Action == actionRemove {
 		// A service ID is removed only once. Managers can observe it at different times.
 		h := sha256.New()
@@ -172,9 +179,10 @@ func normalizedAction(
 		case actionUpdate:
 			return action, serviceUpdateAttributes(source), true
 		}
+	case events.NodeEventType:
+		return normalizedNodeAction(action, source)
 	case events.BuilderEventType,
 		events.ConfigEventType,
-		events.NodeEventType,
 		events.PluginEventType,
 		events.SecretEventType:
 		return "", nil, false

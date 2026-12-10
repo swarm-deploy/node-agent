@@ -15,7 +15,7 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
-// CI runs this against the released journal server with a temporary SQLite database.
+// CI runs this against a journal server with a temporary SQLite database.
 func TestServiceDeliveryAcrossManagers(t *testing.T) {
 	endpoint := os.Getenv("NODE_JOURNAL_TEST_ENDPOINT")
 	if endpoint == "" {
@@ -46,8 +46,8 @@ func TestServiceDeliveryAcrossManagers(t *testing.T) {
 	laterRemove.TimeNano += int64(time.Second)
 	laterRemove.Actor.Attributes = map[string]string{"name": name, "manager-local": "different"}
 
-	deliverServiceBatch(t, ctx, write, read, "manager-a", create, update, remove)
-	deliverServiceBatch(t, ctx, write, read, "manager-b", update, laterRemove)
+	deliverEventBatch(t, ctx, write, read, "manager-a", create, update, remove)
+	deliverEventBatch(t, ctx, write, read, "manager-b", update, laterRemove)
 
 	for _, tc := range []struct {
 		action   string
@@ -83,12 +83,12 @@ func TestServiceDeliveryAcrossManagers(t *testing.T) {
 	}
 }
 
-func deliverServiceBatch(t *testing.T, ctx context.Context, write pb.JournalWriteServiceClient,
+func deliverEventBatch(t *testing.T, ctx context.Context, write pb.JournalWriteServiceClient,
 	read pb.JournalReadServiceClient, node string, messages ...events.Message,
 ) {
 	t.Helper()
 	spool := openTestSpool(t)
-	metrics := NewMetrics("service_delivery", spool)
+	metrics := NewMetrics("event_delivery", spool)
 	collector := NewCollector(nil, spool, metrics)
 	// Replay the retained stream before delivery. Only the first pass occupies spool positions.
 	for pass := range 2 {
