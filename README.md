@@ -77,10 +77,24 @@ removes any events that have not yet been delivered.
 | `NODE_AGENT_JOURNAL_REQUEST_TIMEOUT` | `10s` | Timeout for one gRPC request |
 
 The collector journals selected container lifecycle and health events, network
-and volume lifecycle events, selected image events, daemon reloads, and Swarm
-service creation, update and removal. It never
+and volume lifecycle events, selected image events, daemon reloads, Swarm
+service creation, update and removal, and Swarm node disconnections. It never
 forwards raw Docker event payloads, arbitrary labels, or exec commands. Standard
 Swarm labels are used only to populate stack, service, and task fields.
+
+### Swarm node disconnections
+
+Manager agents keep a durable snapshot of Swarm node status. When a node moves
+from `ready` to any other state, or disappears from the manager snapshot, the
+agent records `node/disconnected` with `scope=swarm`, the Docker node ID in
+`actor_id`, the hostname in `actor_name`, and the observed `status` attribute.
+The first snapshot establishes a baseline and does not create historical events.
+
+The snapshot and resulting events are committed atomically to the local spool.
+All managers can observe the transition, so the source identity is derived from
+the node ID, Swarm object version and resulting status. Node Journal stores the
+first observation and deduplicates equivalent observations from other managers.
+Deploy a Node Journal version that accepts node events before upgrading agents.
 
 ### Swarm service events
 

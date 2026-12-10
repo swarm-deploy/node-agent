@@ -18,14 +18,15 @@ import (
 )
 
 const (
-	stackNameLabel   = "com.docker.stack.namespace"
-	serviceNameLabel = "com.docker.swarm.service.name"
-	taskIDLabel      = "com.docker.swarm.task.id"
-	taskNameLabel    = "com.docker.swarm.task.name"
-	actionCreate     = "create"
-	actionDestroy    = "destroy"
-	actionRemove     = "remove"
-	actionUpdate     = "update"
+	stackNameLabel     = "com.docker.stack.namespace"
+	serviceNameLabel   = "com.docker.swarm.service.name"
+	taskIDLabel        = "com.docker.swarm.task.id"
+	taskNameLabel      = "com.docker.swarm.task.name"
+	actionCreate       = "create"
+	actionDestroy      = "destroy"
+	actionRemove       = "remove"
+	actionUpdate       = "update"
+	dockerEventsSource = "docker_events"
 )
 
 var errIgnoredEvent = errors.New("docker event is not journaled")
@@ -43,7 +44,7 @@ func Normalize(message events.Message) (*pb.IncomingEvent, []byte, error) {
 	actorAttributes := message.Actor.Attributes
 	event := &pb.IncomingEvent{
 		OccurredAt: timestamppb.New(occurredAt),
-		Source:     "docker_events",
+		Source:     dockerEventsSource,
 		Scope:      message.Scope,
 		ObjectType: string(message.Type),
 		Action:     action,
@@ -131,7 +132,7 @@ func writeHashString(h hash.Hash, value string) {
 func CollectorEvent(action string, occurredAt time.Time) *pb.IncomingEvent {
 	return &pb.IncomingEvent{
 		OccurredAt: timestamppb.New(occurredAt.UTC()),
-		Source:     "docker_events",
+		Source:     dockerEventsSource,
 		Scope:      "local",
 		ObjectType: "collector",
 		Action:     action,

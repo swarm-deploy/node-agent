@@ -173,6 +173,10 @@ func setupJournal(
 		{Name: "journal-collector", Run: collector.Run},
 		{Name: "journal-sender", Run: sender.Run},
 	}
+	if dockerInfo.Swarm.ControlAvailable {
+		nodeCollector := journal.NewNodeCollector(dockerClient, spool, journalMetrics)
+		entries = append(entries, entrypoint.Entrypoint{Name: "journal-node-collector", Run: nodeCollector.Run})
+	}
 	if metricsCfg.Enabled {
 		resources := resourcemetrics.New(
 			metricsCfg,
