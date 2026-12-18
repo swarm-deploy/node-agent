@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/http/httptrace"
 	"time"
 
 	"github.com/docker/docker/api/types/events"
@@ -18,6 +19,7 @@ type Collector struct {
 	docker  dockerEventClient
 	spool   *Spool
 	metrics *Metrics
+	procfs  *procfsObserver
 }
 
 const dockerEventHistoryLimit = 256
@@ -30,6 +32,19 @@ func NewCollector(docker dockerEventClient, spool *Spool, metrics *Metrics) *Col
 
 //nolint:gocognit // Reconnect, overflow recovery, and retry state intentionally share one loop.
 func (c *Collector) Run(ctx context.Context) error {
+	if c.procfs != nil {
+		procCtx, cancel := context.WithCancel(ctx)
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			c.procfs.run(procCtx, c.spool, c.metrics)
+		}()
+		c.procfs.trigger()
+		defer func() {
+			cancel()
+			<-done
+		}()
+	}
 	backoff := retryBackoff{}
 	overflow := false
 	for {
@@ -45,7 +60,7 @@ func (c *Collector) Run(ctx context.Context) error {
 
 		collected, err := c.collect(ctx)
 		if ctx.Err() != nil {
-			return nil //nolint:nilerr // The stream error was caused by graceful context cancellation.
+			return nil
 		}
 		if collected {
 			backoff.Reset()
@@ -84,6 +99,13 @@ func (c *Collector) collect(ctx context.Context) (bool, error) {
 func (c *Collector) collectStream(ctx context.Context, since time.Time, checkpoint []byte) (bool, error) {
 	streamCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
+	if c.procfs != nil {
+		// The SDK waits for an HTTP response before exposing the stream. Its
+		// message channel need not receive anything on a quiet node.
+		streamCtx = httptrace.WithClientTrace(streamCtx, &httptrace.ClientTrace{
+			GotFirstResponseByte: c.procfs.trigger,
+		})
+	}
 	messages, errs := c.docker.Events(streamCtx, events.ListOptions{Since: since.Format(time.RFC3339Nano)})
 	collected := false
 	for messages != nil || errs != nil {

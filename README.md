@@ -67,6 +67,10 @@ and all events awaiting a durable acknowledgement. Mount the spool path from
 persistent node-local storage: deleting it starts a new producer history and
 removes any events that have not yet been delivered.
 
+If the Swarm node ID or Docker Engine ID changes between agent starts, the
+sender drains pending events with their original identity before sending events
+from the new identity. Both batches share the same sequence and producer UUID.
+
 | Environment variable | Default | Description |
 | --- | --- | --- |
 | `NODE_AGENT_JOURNAL_ENDPOINT` | empty | Node Journal gRPC endpoint; empty disables collection |
@@ -81,6 +85,35 @@ and volume lifecycle events, selected image events, daemon reloads, Swarm
 service creation, update and removal, and Swarm node connectivity and removal. It never
 forwards raw Docker event payloads, arbitrary labels, or exec commands. Standard
 Swarm labels are used only to populate stack, service, and task fields.
+
+### Local boot and Docker process observations
+
+With a local Unix Docker socket, mount the same host's `/proc` read-only and
+point the existing `NODE_AGENT_METRICS_PROC_ROOT` at that mount. These
+observations also work with resource metrics disabled. The journal stores a
+baseline in the node-local spool at first observation. It compares observations
+at startup and on Docker Events reconnect, with bounded retries if procfs or
+the process identity is temporarily unavailable. Several visible `dockerd`
+processes leave the process identity unknown.
+
+A changed boot emits `procfs/local node/rebooted`. A changed Docker PID or
+start time in the same boot emits `procfs/local daemon/restarted`, independently
+of Docker configuration reloads and manager-observed connectivity.
+
+For `node/rebooted`, `occurred_at` is the kernel boot time (`btime` in host
+`/proc/stat`, in whole seconds). For `daemon/restarted`, it is the estimated
+start of the new dockerd process, adding field 22 of `/proc/<pid>/stat` in
+clock ticks divided by `CLK_TCK`. Both timestamps use UTC. Missing, invalid
+or future source times fall back to detection time with a warning. A delayed
+agent or delivery retry does not shift a valid source time.
+
+Several transitions between observations can yield one confirmed change.
+Missing events leave the cause of a disconnect unknown. Boot IDs, procfs
+contents and command lines stay on the node.
+
+Roll out a Node Journal version that accepts `procfs` first, then swarm-deploy
+with the matching UI and tool support, then node-agent. An older receiver can
+reject a batch containing the new source.
 
 ### Swarm node events
 

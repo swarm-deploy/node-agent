@@ -31,10 +31,10 @@ type Sender struct {
 }
 
 type ProducerMetadata struct {
-	NodeID       string
-	NodeName     string
-	EngineID     string
-	AgentVersion string
+	NodeID       string `json:"node_id"`
+	NodeName     string `json:"node_name"`
+	EngineID     string `json:"engine_id"`
+	AgentVersion string `json:"agent_version"`
 }
 
 func NewSender(
@@ -105,13 +105,13 @@ func (s *Sender) Run(ctx context.Context) error {
 }
 
 func (s *Sender) send(ctx context.Context, events []*pb.IncomingEvent) error {
-	producer, err := s.producer()
+	producer, limit, err := s.spool.batchProducer(s.metadata, events)
 	if err != nil {
 		return err
 	}
 	requestCtx, cancel := context.WithTimeout(ctx, s.requestTimeout)
 	defer cancel()
-	request := boundedAppendRequest(producer, events)
+	request := boundedAppendRequest(producer, events[:limit])
 	response, err := s.client.AppendEvents(requestCtx, request)
 	if err != nil {
 		// A smaller server limit must not trap the same oversized batch at the
@@ -180,13 +180,17 @@ func (s *Sender) producer() (*pb.ProducerMetadata, error) {
 	if err != nil {
 		return nil, fmt.Errorf("read journal producer id: %w", err)
 	}
+	return s.metadata.protobuf(id), nil
+}
+
+func (m ProducerMetadata) protobuf(id string) *pb.ProducerMetadata {
 	return &pb.ProducerMetadata{
 		Id:           id,
-		NodeId:       s.metadata.NodeID,
-		NodeName:     s.metadata.NodeName,
-		EngineId:     s.metadata.EngineID,
-		AgentVersion: s.metadata.AgentVersion,
-	}, nil
+		NodeId:       m.NodeID,
+		NodeName:     m.NodeName,
+		EngineId:     m.EngineID,
+		AgentVersion: m.AgentVersion,
+	}
 }
 
 func (s *Sender) reconcileSequenceFailure(err error) error {

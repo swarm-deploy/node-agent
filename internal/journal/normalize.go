@@ -27,6 +27,7 @@ const (
 	actionRemove       = "remove"
 	actionUpdate       = "update"
 	dockerEventsSource = "docker_events"
+	localScope         = "local"
 )
 
 var errIgnoredEvent = errors.New("docker event is not journaled")
@@ -53,7 +54,7 @@ func Normalize(message events.Message) (*pb.IncomingEvent, []byte, error) {
 		Attributes: attributes,
 	}
 	if event.Scope == "" {
-		event.Scope = "local"
+		event.Scope = localScope
 	}
 	//nolint:exhaustive // Only event types with additional normalized fields need enrichment.
 	switch message.Type {
@@ -140,7 +141,7 @@ func CollectorEvent(action string, occurredAt time.Time) *pb.IncomingEvent {
 	return &pb.IncomingEvent{
 		OccurredAt: timestamppb.New(occurredAt.UTC()),
 		Source:     dockerEventsSource,
-		Scope:      "local",
+		Scope:      localScope,
 		ObjectType: "collector",
 		Action:     action,
 	}

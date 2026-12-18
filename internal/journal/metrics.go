@@ -21,7 +21,7 @@ func NewMetrics(namespace string, spool *Spool) *Metrics {
 			Namespace: namespace,
 			Subsystem: metricsSubsystem,
 			Name:      "events_collected_total",
-			Help:      "Number of Docker events persisted to the local journal spool.",
+			Help:      "Number of events persisted to the local journal spool.",
 		}),
 		sent: prometheus.NewCounter(prometheus.CounterOpts{
 			Namespace: namespace,
