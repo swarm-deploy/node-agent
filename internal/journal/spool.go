@@ -242,15 +242,15 @@ func (s *Spool) Acknowledge(sequence uint64) error {
 		if err := putUint64(meta, pendingBytesKey, pendingBytes); err != nil {
 			return err
 		}
-		return putUint64(meta, acknowledgedSequenceKey, sequence)
+		if err := putUint64(meta, acknowledgedSequenceKey, sequence); err != nil {
+			return err
+		}
+		return advanceProducerRanges(meta, sequence, false)
 	})
 	if err == nil {
 		s.signalChanged()
 		if freed {
-			select {
-			case s.spaceFreed <- struct{}{}:
-			default:
-			}
+			s.signalSpaceFreed()
 		}
 	}
 	return err
@@ -338,6 +338,9 @@ func (s *Spool) rotateProducer() error {
 		if err = meta.Put(producerIDKey, []byte(uuid.NewString())); err != nil {
 			return err
 		}
+		if err = advanceProducerRanges(meta, getUint64(meta, acknowledgedSequenceKey), true); err != nil {
+			return err
+		}
 		if err = putUint64(meta, acknowledgedSequenceKey, 0); err != nil {
 			return err
 		}
@@ -350,6 +353,13 @@ func (s *Spool) rotateProducer() error {
 		s.signalChanged()
 	}
 	return err
+}
+
+func (s *Spool) signalSpaceFreed() {
+	select {
+	case s.spaceFreed <- struct{}{}:
+	default:
+	}
 }
 
 func (s *Spool) signalChanged() {

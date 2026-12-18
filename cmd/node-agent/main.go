@@ -142,6 +142,16 @@ func setupJournal(
 	if err != nil {
 		return nil, nil, nil, err
 	}
+	producer := journal.ProducerMetadata{
+		NodeID:       dockerInfo.Swarm.NodeID,
+		NodeName:     dockerInfo.Name,
+		EngineID:     dockerInfo.ID,
+		AgentVersion: version,
+	}
+	if err = spool.BindProducer(producer); err != nil {
+		_ = spool.Close()
+		return nil, nil, nil, fmt.Errorf("bind journal producer: %w", err)
+	}
 	journalMetrics := journal.NewMetrics(metricsNamespace, spool)
 	for _, collector := range journalMetrics.Collectors() {
 		if err = prometheus.Register(collector); err != nil {
@@ -159,12 +169,7 @@ func setupJournal(
 	sender := journal.NewSender(
 		pb.NewJournalWriteServiceClient(connection),
 		spool,
-		journal.ProducerMetadata{
-			NodeID:       dockerInfo.Swarm.NodeID,
-			NodeName:     dockerInfo.Name,
-			EngineID:     dockerInfo.ID,
-			AgentVersion: version,
-		},
+		producer,
 		cfg.BatchSize,
 		cfg.HeartbeatInterval,
 		cfg.RequestTimeout,

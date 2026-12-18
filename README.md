@@ -67,6 +67,10 @@ and all events awaiting a durable acknowledgement. Mount the spool path from
 persistent node-local storage: deleting it starts a new producer history and
 removes any events that have not yet been delivered.
 
+If the Swarm node ID or Docker Engine ID changes between agent starts, the
+sender drains pending events with their original identity before sending events
+from the new identity. Both batches share the same sequence and producer UUID.
+
 | Environment variable | Default | Description |
 | --- | --- | --- |
 | `NODE_AGENT_JOURNAL_ENDPOINT` | empty | Node Journal gRPC endpoint; empty disables collection |
