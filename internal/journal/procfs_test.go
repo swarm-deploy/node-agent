@@ -125,7 +125,7 @@ func TestProcfsTransitionsAcrossSpoolReopen(t *testing.T) {
 				writeDockerd(t, root, tc.pid, tc.ticks)
 			}
 			snapshot := readProcfs(os.DirFS(root), tc.node)
-			inserted, err := spool.recordProcfs(snapshot, "engine", at)
+			inserted, err := spool.recordProcfs(snapshot, "engine", procfsTimes{boot: at, daemon: at})
 			if err != nil || inserted != (tc.want != "") {
 				t.Fatalf("recordProcfs inserted=%v, err=%v, want %q", inserted, err, tc.want)
 			}
@@ -204,7 +204,8 @@ func TestProcfsSpoolFullRollsBackAndRetriesAfterAck(t *testing.T) {
 	at := time.Now().UTC()
 	writeBoot(t, root, bootA)
 	writeDockerd(t, root, 10, 100)
-	if _, err := spool.recordProcfs(readProcfs(os.DirFS(root), "worker"), "engine", at); err != nil {
+	times := procfsTimes{boot: at, daemon: at}
+	if _, err := spool.recordProcfs(readProcfs(os.DirFS(root), "worker"), "engine", times); err != nil {
 		t.Fatal(err)
 	}
 	fp := []byte("fingerprint")
@@ -217,13 +218,14 @@ func TestProcfsSpoolFullRollsBackAndRetriesAfterAck(t *testing.T) {
 	spool.maxBytes = before.PendingBytes
 	writeBoot(t, root, bootB)
 	snapshot := readProcfs(os.DirFS(root), "worker")
-	if inserted, err := spool.recordProcfs(snapshot, "engine", at); inserted || !errors.Is(err, ErrSpoolFull) {
+	if inserted, err := spool.recordProcfs(snapshot, "engine", times); inserted || !errors.Is(err, ErrSpoolFull) {
 		t.Fatalf("full spool: %v, %v", inserted, err)
 	}
 	if after := procfsSpoolStats(t, spool); before != after {
 		t.Fatalf("rollback changed stats: before=%+v, after=%+v", before, after)
 	}
-	observer := &procfsObserver{engineID: "engine"}
+	writeProcFile(t, root, "stat", "btime 1700000000\n")
+	observer := &procfsObserver{root: root, engineID: "engine"}
 	recorded := make(chan error, 1)
 	go func() { recorded <- observer.record(t.Context(), spool, NewMetrics("procfs", spool), snapshot) }()
 	if err := spool.Acknowledge(1); err != nil {
@@ -241,6 +243,7 @@ func TestProcfsSpoolFullRollsBackAndRetriesAfterAck(t *testing.T) {
 	if len(events) != 1 || events[0].Sequence != 2 || events[0].Action != "rebooted" {
 		t.Fatalf("retry pending = %v", events)
 	}
+	verifyProcfsEvent(t, events[0], 2, "rebooted", time.Unix(1700000000, 0))
 	if after := procfsSpoolStats(t, spool); after.PendingBytes != uint64(proto.Size(events[0])) {
 		t.Fatalf("incorrect serialized pending bytes: %+v", after)
 	}
@@ -386,5 +389,72 @@ func waitProcfsBaseline(t *testing.T, spool *Spool) {
 		case <-timeout.C:
 			t.Fatal("quiet subscription did not record a baseline")
 		}
+	}
+}
+
+func TestProcfsLateObservationUsesBootAndDaemonStart(t *testing.T) {
+	root := t.TempDir()
+	spool := openProcfsSpool(t, filepath.Join(t.TempDir(), "spool.db"))
+	defer spool.Close()
+	observer := procfsObserver{root: root, nodeID: "worker", engineID: "engine"}
+	metrics := NewMetrics("timing", spool)
+	boot := time.Unix(1_700_000_000, 0).UTC()
+	hz := clockTicksPerSecond()
+	if hz == 0 {
+		t.Fatal("CLK_TCK unavailable")
+	}
+	writeBoot(t, root, bootA)
+	writeProcFile(t, root, "stat", "btime 1699999000\n")
+	writeDockerd(t, root, 10, hz)
+	observer.observe(t.Context(), spool, metrics)
+
+	// Docker replay can precede both procfs observations in the spool.
+	containerStart := boot.Add(30 * time.Second)
+	if _, err := spool.AppendDocker(testEvent(containerStart, "start"), []byte("start")); err != nil {
+		t.Fatal(err)
+	}
+	writeProcFile(t, root, "stat", "cpu  1 1 1 1\nintr 123\nbtime 1700000000\nprocesses 10\n")
+	writeBoot(t, root, bootB)
+	writeDockerd(t, root, 10, 2*hz)
+	observer.observe(t.Context(), spool, metrics)
+	writeDockerd(t, root, 10, 12*hz+hz/2)
+	observer.observe(t.Context(), spool, metrics)
+	// Changing only the wall clock must not produce another event.
+	writeProcFile(t, root, "stat", "btime 1700000001\n")
+	observer.observe(t.Context(), spool, metrics)
+	events := pendingProcfs(t, spool)
+	if len(events) != 3 || !events[0].OccurredAt.AsTime().Equal(containerStart) {
+		t.Fatalf("unexpected spool: %v", events)
+	}
+	verifyProcfsEvent(t, events[1], 2, "rebooted", boot)
+	verifyProcfsEvent(t, events[2], 3, "restarted", boot.Add(12500*time.Millisecond))
+}
+
+func TestProcfsTimeFallback(t *testing.T) {
+	root := t.TempDir()
+	now := time.Unix(1_700_000_000, 0).UTC()
+	for _, stat := range []string{"", "cpu 0 0\n", "btime invalid\n", "btime 0\n", "btime 1700000001\n"} {
+		if stat != "" {
+			writeProcFile(t, root, "stat", stat)
+		}
+		times, err := readProcfsTimes(os.DirFS(root), 101, now)
+		if err == nil || !times.boot.Equal(now) || !times.daemon.Equal(now) {
+			t.Fatalf("stat=%q: times=%v, err=%v", stat, times, err)
+		}
+	}
+	writeProcFile(t, root, "stat", "btime 1699999900\n")
+	times, err := readProcfsTimes(os.DirFS(root), 0, now)
+	if err != nil || !times.boot.Equal(now.Add(-100*time.Second)) {
+		t.Fatalf("boot without dockerd: %v, %v", times, err)
+	}
+	for _, tc := range []struct{ ticks, hz uint64 }{{1, 0}, {10001, 100}, {^uint64(0), 100}} {
+		got, startErr := daemonStartTime(times.boot.Unix(), tc.ticks, tc.hz, now)
+		if startErr == nil || !got.Equal(now) {
+			t.Fatalf("invalid start %+v: %v, %v", tc, got, startErr)
+		}
+	}
+	start, err := daemonStartTime(times.boot.Unix(), 375, 250, now)
+	if err != nil || !start.Equal(times.boot.Add(1500*time.Millisecond)) {
+		t.Fatalf("fractional process start: %v, %v", start, err)
 	}
 }

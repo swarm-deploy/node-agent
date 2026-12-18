@@ -26,7 +26,7 @@ func TestSenderPreservesPendingProducerAcrossRejoin(t *testing.T) {
 	observe := func(p ProducerMetadata, boot string, pid uint64) {
 		t.Helper()
 		snapshot := procfsSnapshot{NodeID: p.NodeID, BootID: boot, Daemon: daemonProcess{PID: pid, StartTime: 42}}
-		if _, err := spool.recordProcfs(snapshot, p.EngineID, time.Now()); err != nil {
+		if _, err := spool.recordProcfs(snapshot, p.EngineID, procfsTimes{boot: time.Now(), daemon: time.Now()}); err != nil {
 			t.Fatal(err)
 		}
 	}

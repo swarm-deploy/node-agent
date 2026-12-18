@@ -105,16 +105,19 @@ func (o *procfsObserver) record(
 	metrics *Metrics,
 	snapshot procfsSnapshot,
 ) error {
-	detectedAt := time.Now().UTC()
+	times, timingErr := readProcfsTimes(os.DirFS(o.root), snapshot.Daemon.StartTime, time.Now().UTC())
 	for {
-		inserted, err := spool.recordProcfs(snapshot, o.engineID, detectedAt)
+		inserted, err := spool.recordProcfs(snapshot, o.engineID, times)
 		if !errors.Is(err, ErrSpoolFull) {
 			if inserted {
 				metrics.collected.Inc()
+				if timingErr != nil {
+					slog.WarnContext(ctx, "incomplete procfs event timing", slog.Any("err", timingErr))
+				}
 			}
 			return err
 		}
-		// Keep the observed transition and its detection time while waiting.
+		// Keep the observed transition and its original timestamp while waiting.
 		// ACKs release space independently of collection and wake this worker.
 		select {
 		case <-ctx.Done():

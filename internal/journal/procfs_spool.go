@@ -18,7 +18,7 @@ var procfsSnapshotKey = []byte("procfs_snapshot")
 
 var errProcfsUnchanged = errors.New("procfs snapshot is unchanged")
 
-func (s *Spool) recordProcfs(observed procfsSnapshot, engineID string, detectedAt time.Time) (bool, error) {
+func (s *Spool) recordProcfs(observed procfsSnapshot, engineID string, times procfsTimes) (bool, error) {
 	if observed.BootID == "" || observed.NodeID == "" {
 		return false, nil
 	}
@@ -31,7 +31,7 @@ func (s *Spool) recordProcfs(observed procfsSnapshot, engineID string, detectedA
 				return fmt.Errorf("decode journal procfs snapshot: %w", err)
 			}
 		}
-		after, event := procfsTransition(before, observed, engineID, detectedAt)
+		after, event := procfsTransition(before, observed, engineID, times)
 		if before == after {
 			return errProcfsUnchanged
 		}
@@ -59,17 +59,17 @@ func (s *Spool) recordProcfs(observed procfsSnapshot, engineID string, detectedA
 func procfsTransition(
 	before, after procfsSnapshot,
 	engineID string,
-	detectedAt time.Time,
+	times procfsTimes,
 ) (procfsSnapshot, *pb.IncomingEvent) {
 	switch {
 	case before.NodeID != after.NodeID || before.BootID == "":
 		return after, nil
 	case before.BootID != after.BootID:
-		return after, procfsEvent("node", "rebooted", after.NodeID, after, detectedAt)
+		return after, procfsEvent("node", "rebooted", after.NodeID, after, times.boot)
 	case after.Daemon.PID == 0:
 		return before, nil
 	case before.Daemon.PID != 0 && before.Daemon != after.Daemon:
-		return after, procfsEvent("daemon", "restarted", engineID, after, detectedAt)
+		return after, procfsEvent("daemon", "restarted", engineID, after, times.daemon)
 	default:
 		return after, nil
 	}

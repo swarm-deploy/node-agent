@@ -98,10 +98,17 @@ processes leave the process identity unknown.
 
 A changed boot emits `procfs/local node/rebooted`. A changed Docker PID or
 start time in the same boot emits `procfs/local daemon/restarted`, independently
-of Docker configuration reloads and manager-observed connectivity. The event
-timestamp is UTC detection time. The actual transition may have happened
-earlier. Several transitions between observations can yield one confirmed
-change. Missing events leave the cause of a disconnect unknown. Boot IDs, procfs
+of Docker configuration reloads and manager-observed connectivity.
+
+For `node/rebooted`, `occurred_at` is the kernel boot time (`btime` in host
+`/proc/stat`, in whole seconds). For `daemon/restarted`, it is the estimated
+start of the new dockerd process, adding field 22 of `/proc/<pid>/stat` in
+clock ticks divided by `CLK_TCK`. Both timestamps use UTC. Missing, invalid
+or future source times fall back to detection time with a warning. A delayed
+agent or delivery retry does not shift a valid source time.
+
+Several transitions between observations can yield one confirmed change.
+Missing events leave the cause of a disconnect unknown. Boot IDs, procfs
 contents and command lines stay on the node.
 
 Roll out a Node Journal version that accepts `procfs` first, then swarm-deploy
