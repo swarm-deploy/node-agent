@@ -39,9 +39,10 @@ var (
 )
 
 type Spool struct {
-	db       *bolt.DB
-	maxBytes uint64
-	changed  chan struct{}
+	db         *bolt.DB
+	maxBytes   uint64
+	changed    chan struct{}
+	spaceFreed chan struct{}
 }
 
 type SpoolStats struct {
@@ -63,7 +64,7 @@ func OpenSpool(path string, maxBytes int64) (*Spool, error) {
 	if err != nil {
 		return nil, fmt.Errorf("open journal spool: %w", err)
 	}
-	s := &Spool{db: db, maxBytes: uint64(maxBytes), changed: make(chan struct{}, 1)}
+	s := &Spool{db: db, maxBytes: uint64(maxBytes), changed: make(chan struct{}, 1), spaceFreed: make(chan struct{}, 1)}
 	if err = db.Update(func(tx *bolt.Tx) error {
 		meta, createErr := tx.CreateBucketIfNotExists(metaBucket)
 		if createErr != nil {
@@ -142,40 +143,15 @@ func (s *Spool) AdvanceDockerCursor(at time.Time, fingerprint []byte) error {
 	})
 }
 
-//nolint:gocognit // The transaction deliberately keeps event, sequence, byte count, and cursor updates atomic.
 func (s *Spool) append(event *pb.IncomingEvent, cursorTime int64, fingerprint []byte, updateCursor bool) (bool, error) {
 	inserted := false
 	err := s.db.Update(func(tx *bolt.Tx) error {
-		meta := tx.Bucket(metaBucket)
 		if updateCursor && tx.Bucket(dockerFingerprintsBucket).Get(fingerprint) != nil {
 			return nil
 		}
-
-		sequence := getUint64(meta, nextSequenceKey)
-		if sequence == 0 {
-			sequence = 1
+		if err := s.appendEvent(tx, event); err != nil {
+			return err
 		}
-		copyEvent := &pb.IncomingEvent{}
-		proto.Merge(copyEvent, event)
-		copyEvent.Sequence = sequence
-		payload, marshalErr := proto.MarshalOptions{Deterministic: true}.Marshal(copyEvent)
-		if marshalErr != nil {
-			return fmt.Errorf("marshal journal event: %w", marshalErr)
-		}
-		pendingBytes := getUint64(meta, pendingBytesKey)
-		if pendingBytes >= s.maxBytes || uint64(len(payload)) > s.maxBytes-pendingBytes {
-			return ErrSpoolFull
-		}
-		if putErr := tx.Bucket(eventsBucket).Put(sequenceKey(sequence), payload); putErr != nil {
-			return putErr
-		}
-		if putErr := putUint64(meta, nextSequenceKey, sequence+1); putErr != nil {
-			return putErr
-		}
-		if putErr := putUint64(meta, pendingBytesKey, pendingBytes+uint64(len(payload))); putErr != nil {
-			return putErr
-		}
-
 		if updateCursor {
 			if putErr := advanceCursor(tx, cursorTime, fingerprint); putErr != nil {
 				return putErr
@@ -185,6 +161,31 @@ func (s *Spool) append(event *pb.IncomingEvent, cursorTime int64, fingerprint []
 		return nil
 	})
 	return inserted, err
+}
+
+func (s *Spool) appendEvent(tx *bolt.Tx, event *pb.IncomingEvent) error {
+	meta := tx.Bucket(metaBucket)
+	sequence := getUint64(meta, nextSequenceKey)
+	if sequence == 0 {
+		sequence = 1
+	}
+	copyEvent := proto.CloneOf(event)
+	copyEvent.Sequence = sequence
+	payload, marshalErr := proto.MarshalOptions{Deterministic: true}.Marshal(copyEvent)
+	if marshalErr != nil {
+		return fmt.Errorf("marshal journal event: %w", marshalErr)
+	}
+	pendingBytes := getUint64(meta, pendingBytesKey)
+	if pendingBytes >= s.maxBytes || uint64(len(payload)) > s.maxBytes-pendingBytes {
+		return ErrSpoolFull
+	}
+	if err := tx.Bucket(eventsBucket).Put(sequenceKey(sequence), payload); err != nil {
+		return err
+	}
+	if err := putUint64(meta, nextSequenceKey, sequence+1); err != nil {
+		return err
+	}
+	return putUint64(meta, pendingBytesKey, pendingBytes+uint64(len(payload)))
 }
 
 func (s *Spool) CursorTime() (time.Time, error) {
@@ -219,6 +220,7 @@ func (s *Spool) Pending(limit int) ([]*pb.IncomingEvent, error) {
 }
 
 func (s *Spool) Acknowledge(sequence uint64) error {
+	freed := false
 	err := s.db.Update(func(tx *bolt.Tx) error {
 		meta := tx.Bucket(metaBucket)
 		acknowledged := getUint64(meta, acknowledgedSequenceKey)
@@ -231,6 +233,7 @@ func (s *Spool) Acknowledge(sequence uint64) error {
 		for key, value := cursor.First(); key != nil && binary.BigEndian.Uint64(key) <= sequence; key, value = cursor.Next() {
 			if uint64(len(value)) <= pendingBytes {
 				pendingBytes -= uint64(len(value))
+				freed = true
 			}
 			if err := cursor.Delete(); err != nil {
 				return err
@@ -243,6 +246,12 @@ func (s *Spool) Acknowledge(sequence uint64) error {
 	})
 	if err == nil {
 		s.signalChanged()
+		if freed {
+			select {
+			case s.spaceFreed <- struct{}{}:
+			default:
+			}
+		}
 	}
 	return err
 }

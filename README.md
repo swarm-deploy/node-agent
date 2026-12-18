@@ -82,6 +82,28 @@ service creation, update and removal, and Swarm node connectivity and removal. I
 forwards raw Docker event payloads, arbitrary labels, or exec commands. Standard
 Swarm labels are used only to populate stack, service, and task fields.
 
+### Local boot and Docker process observations
+
+With a local Unix Docker socket, mount the same host's `/proc` read-only and
+point the existing `NODE_AGENT_METRICS_PROC_ROOT` at that mount. These
+observations also work with resource metrics disabled. The journal stores a
+baseline in the node-local spool at first observation. It compares observations
+at startup and on Docker Events reconnect, with bounded retries if procfs or
+the process identity is temporarily unavailable. Several visible `dockerd`
+processes leave the process identity unknown.
+
+A changed boot emits `procfs/local node/rebooted`. A changed Docker PID or
+start time in the same boot emits `procfs/local daemon/restarted`, independently
+of Docker configuration reloads and manager-observed connectivity. The event
+timestamp is UTC detection time. The actual transition may have happened
+earlier. Several transitions between observations can yield one confirmed
+change. Missing events leave the cause of a disconnect unknown. Boot IDs, procfs
+contents and command lines stay on the node.
+
+Roll out a Node Journal version that accepts `procfs` first, then swarm-deploy
+with the matching UI and tool support, then node-agent. An older receiver can
+reject a batch containing the new source.
+
 ### Swarm node events
 
 The existing Docker collector processes manager-observed node events through the

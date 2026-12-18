@@ -155,6 +155,7 @@ func setupJournal(
 		return nil, nil, nil, fmt.Errorf("initialize node-journal client: %w", err)
 	}
 	collector := journal.NewCollector(dockerClient, spool, journalMetrics)
+	collector.WithProcfs(metricsCfg.ProcRoot, dockerClient.DaemonHost(), dockerInfo.Swarm.NodeID, dockerInfo.ID)
 	sender := journal.NewSender(
 		pb.NewJournalWriteServiceClient(connection),
 		spool,
