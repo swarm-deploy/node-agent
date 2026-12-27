@@ -34,7 +34,7 @@ func (s *Storage) reportVolumes(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	req := &pb.ReportNodeVolumesRequest{NodeId: s.nodeID, CollectedAt: timestamppb.Now(), Complete: true}
+	req := &pb.ReportNodeVolumesRequest{NodeId: s.nodeID, Complete: true}
 	volumes := make(map[string]*pb.NodeVolumeSnapshot)
 	for _, v := range listed.Volumes {
 		if v == nil || v.Name == "" {
@@ -66,7 +66,7 @@ func (s *Storage) reportVolumes(ctx context.Context) error {
 			targets[target] = v
 		}
 	}
-	s.scanner.update(targets)
+	s.scanner.update(req, targets)
 	push, stop := context.WithTimeout(ctx, s.timeout)
 	defer stop()
 	_, err = s.journal.ReportNodeVolumes(push, req)

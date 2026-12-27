@@ -88,16 +88,20 @@ func TestWalkCancellation(t *testing.T) {
 
 func TestScanCache(t *testing.T) {
 	var scanner volumeScanner
+	req := &pb.ReportNodeVolumesRequest{}
 	target := scanTarget{nodeID: "node", name: "data", createdAt: 1}
 	snapshot := &pb.NodeVolumeSnapshot{Status: pb.VolumeStatus_VOLUME_STATUS_IN_USE}
-	scanner.update(map[scanTarget]*pb.NodeVolumeSnapshot{target: snapshot})
+	scanner.update(req, map[scanTarget]*pb.NodeVolumeSnapshot{target: snapshot})
 	_, state := scanner.next()
 	if state == nil {
 		t.Fatal("missing initial scan")
 	}
 	result := scanResult{finished: time.Now(), status: pb.VolumeSizingStatus_VOLUME_SIZING_STATUS_OK}
 	scanner.store(target, state, result)
-	scanner.update(map[scanTarget]*pb.NodeVolumeSnapshot{target: snapshot})
+	scanner.update(req, map[scanTarget]*pb.NodeVolumeSnapshot{target: snapshot})
+	if req.CollectedAt.AsTime().Before(result.finished) {
+		t.Fatal("scan newer than inventory")
+	}
 	if snapshot.SizeBytes == nil || *snapshot.SizeBytes != 0 || snapshot.InodeCount == nil ||
 		snapshot.SizedAt == nil || state.due().Sub(result.finished) != activeInterval {
 		t.Fatal(snapshot)
@@ -108,20 +112,20 @@ func TestScanCache(t *testing.T) {
 	result.status = pb.VolumeSizingStatus_VOLUME_SIZING_STATUS_TIMEOUT
 	scanner.store(target, state, result)
 	failed := &pb.NodeVolumeSnapshot{}
-	scanner.update(map[scanTarget]*pb.NodeVolumeSnapshot{target: failed})
+	scanner.update(req, map[scanTarget]*pb.NodeVolumeSnapshot{target: failed})
 	if failed.SizeBytes != nil || failed.SizedAt != nil || state.due().Sub(result.finished) != timeoutInterval {
 		t.Fatal(failed)
 	}
 	replacement := target
 	replacement.createdAt++
-	scanner.update(map[scanTarget]*pb.NodeVolumeSnapshot{replacement: {}})
-	scanner.update(map[scanTarget]*pb.NodeVolumeSnapshot{target: {}})
+	scanner.update(req, map[scanTarget]*pb.NodeVolumeSnapshot{replacement: {}})
+	scanner.update(req, map[scanTarget]*pb.NodeVolumeSnapshot{target: {}})
 	scanner.store(target, state, result)
 	_, next := scanner.next()
 	if next == nil || next == state || !next.result.finished.IsZero() {
 		t.Fatal("late scan was accepted")
 	}
-	scanner.update(nil)
+	scanner.update(req, nil)
 	if _, next = scanner.next(); next != nil {
 		t.Fatal("deleted volume retained")
 	}

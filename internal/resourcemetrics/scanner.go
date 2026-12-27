@@ -44,7 +44,7 @@ type volumeScanner struct {
 	cache map[scanTarget]*scanState
 }
 
-func (s *volumeScanner) update(targets map[scanTarget]*pb.NodeVolumeSnapshot) {
+func (s *volumeScanner) update(req *pb.ReportNodeVolumesRequest, targets map[scanTarget]*pb.NodeVolumeSnapshot) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	next := make(map[scanTarget]*scanState, len(targets))
@@ -58,6 +58,8 @@ func (s *volumeScanner) update(targets map[scanTarget]*pb.NodeVolumeSnapshot) {
 		next[target] = state
 	}
 	s.cache = next
+	// A scan can finish during inventory. Timestamp the snapshot after copying its measurements.
+	req.CollectedAt = timestamppb.Now()
 }
 
 func (r scanResult) apply(v *pb.NodeVolumeSnapshot) {
