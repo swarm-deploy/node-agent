@@ -242,10 +242,18 @@ can run independently of CPU and memory collection.
 Mount `/proc:/host/proc:ro` and `/:/host/root:ro,rslave` as shown below. The
 root bind must include the host filesystems and Docker's volume directory,
 including a custom data-root. Use a Linux host with `openat2` and recursive
-read-only bind support. Verify that the agent sees each observed mount as
-read-only. The host root bind exposes host data to the agent. Enable it only
-on trusted nodes. The agent checks the mount tables and leaves unverified
-volumes unbound and unscanned.
+read-only bind support. The host root bind exposes host data to the agent.
+Enable it only on trusted nodes.
+
+The `ro` flag applies to the initial bind tree. With `rslave`, new host
+submounts can propagate into the container as writable, including Docker
+overlay and network namespace mounts. Verify in the agent's
+`/proc/self/mountinfo` that the mount covering each observed filesystem
+and volume path is read-only. The agent checks both mount tables and
+requires read-only access to each observed path. A failed filesystem check
+prevents that snapshot. Unverified volumes remain in the inventory without
+a filesystem binding or a scan. The scanner skips nested mounts, including
+same-device bind mounts, regardless of their write permissions.
 
 The filesystem report covers ext2, ext3, ext4, XFS, Btrfs, ZFS and F2FS. It
 counts a device once, using the host's mount and superblock flags for read-only
