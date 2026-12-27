@@ -1,6 +1,6 @@
 # Release notes
 
-## Unreleased
+## v0.3.0
 
 - Added optional Storage reporting to Node Journal for filesystem capacity,
   named local volumes, container attachments and background size measurements.
