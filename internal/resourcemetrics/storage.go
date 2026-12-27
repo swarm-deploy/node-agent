@@ -32,7 +32,10 @@ type Storage struct {
 
 func NewStorage(cfg config.Storage, procRoot, nodeID string, docker storageDocker,
 	journal pb.StorageIngestServiceClient, timeout time.Duration) *Storage {
-	return &Storage{cfg: cfg, procRoot: procRoot, nodeID: nodeID, docker: docker, journal: journal, timeout: timeout}
+	return &Storage{
+		cfg: cfg, procRoot: procRoot, nodeID: nodeID, docker: docker, journal: journal, timeout: timeout,
+		scanner: volumeScanner{activeInterval: cfg.ActiveScanInterval, inactiveInterval: cfg.InactiveScanInterval},
+	}
 }
 
 func (s *Storage) Run(ctx context.Context) error {

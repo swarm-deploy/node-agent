@@ -131,9 +131,16 @@ func TestMetricsRejectsEmptyRoots(t *testing.T) {
 		})
 	}
 }
+
 func TestStorageConfig(t *testing.T) {
 	cfg, err := Load()
-	if err != nil || cfg.Storage.Enabled || cfg.Storage.HostRoot != "/host/root" || cfg.Storage.Interval != 2*time.Minute {
+	want := Storage{
+		HostRoot:             "/host/root",
+		Interval:             2 * time.Minute,
+		ActiveScanInterval:   20 * time.Minute,
+		InactiveScanInterval: 8 * time.Hour,
+	}
+	if err != nil || cfg.Storage != want {
 		t.Fatal(cfg.Storage, err)
 	}
 	t.Setenv("NODE_AGENT_STORAGE_ENABLED", "true")
@@ -157,5 +164,24 @@ func TestStorageConfig(t *testing.T) {
 		if _, err = Load(); err == nil {
 			t.Fatal(value)
 		}
+	}
+}
+
+func TestStorageScanIntervals(t *testing.T) {
+	t.Setenv("NODE_AGENT_STORAGE_ENABLED", "true")
+	t.Setenv("NODE_AGENT_JOURNAL_ENDPOINT", "journal:9090")
+	for _, key := range []string{"NODE_AGENT_STORAGE_ACTIVE_SCAN_INTERVAL", "NODE_AGENT_STORAGE_INACTIVE_SCAN_INTERVAL"} {
+		t.Run(key, func(t *testing.T) {
+			t.Setenv(key, "invalid")
+			if _, err := Load(); err == nil {
+				t.Fatal("accepted a malformed scan interval")
+			}
+			for _, value := range []string{"0", "-1m"} {
+				t.Setenv(key, value)
+				if _, err := Load(); err == nil || !strings.Contains(err.Error(), key) {
+					t.Fatalf("%s=%s: expected error naming the setting, got %v", key, value, err)
+				}
+			}
+		})
 	}
 }

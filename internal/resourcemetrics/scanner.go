@@ -16,11 +16,9 @@ import (
 )
 
 const (
-	scanBudget       = 45 * time.Second
-	activeInterval   = 20 * time.Minute
-	inactiveInterval = 8 * time.Hour
-	timeoutInterval  = 3 * time.Hour
-	scanCooldown     = 3 * time.Second
+	scanBudget      = 45 * time.Second
+	timeoutInterval = 3 * time.Hour
+	scanCooldown    = 3 * time.Second
 )
 
 type measurement struct {
@@ -35,11 +33,14 @@ type scanResult struct {
 }
 
 type scanState struct {
-	active bool
-	result scanResult
+	interval time.Duration
+	result   scanResult
 }
 
 type volumeScanner struct {
+	activeInterval   time.Duration
+	inactiveInterval time.Duration
+
 	mu    sync.Mutex
 	cache map[scanTarget]*scanState
 }
@@ -53,7 +54,10 @@ func (s *volumeScanner) update(req *pb.ReportNodeVolumesRequest, targets map[sca
 		if state == nil {
 			state = &scanState{}
 		}
-		state.active = v.Status == pb.VolumeStatus_VOLUME_STATUS_IN_USE
+		state.interval = s.inactiveInterval
+		if v.Status == pb.VolumeStatus_VOLUME_STATUS_IN_USE {
+			state.interval = s.activeInterval
+		}
 		state.result.apply(v)
 		next[target] = state
 	}
@@ -84,10 +88,7 @@ func (r scanResult) apply(v *pb.NodeVolumeSnapshot) {
 
 func (s *scanState) due() time.Time {
 	const retryFactor = 60
-	interval := inactiveInterval
-	if s.active {
-		interval = activeInterval
-	}
+	interval := s.interval
 	if s.result.status == pb.VolumeSizingStatus_VOLUME_SIZING_STATUS_TIMEOUT {
 		interval = timeoutInterval
 	}

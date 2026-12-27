@@ -237,6 +237,8 @@ can run independently of CPU and memory collection.
 | `NODE_AGENT_STORAGE_ENABLED` | `false` | Enable filesystem and volume observations |
 | `NODE_AGENT_STORAGE_HOST_ROOT` | `/host/root` | Read-only bind mount of the host root |
 | `NODE_AGENT_STORAGE_INTERVAL` | `2m` | Snapshot interval from `1m` to `5m` |
+| `NODE_AGENT_STORAGE_ACTIVE_SCAN_INTERVAL` | `20m` | Size scan interval for volumes mounted by a running container |
+| `NODE_AGENT_STORAGE_INACTIVE_SCAN_INTERVAL` | `8h` | Size scan interval for unused volumes and volumes mounted only by stopped containers |
 | `NODE_AGENT_METRICS_PROC_ROOT` | `/proc` | Host procfs containing `1/mountinfo` |
 
 Mount `/proc:/host/proc:ro` and `/:/host/root:ro,rslave` as shown below. The
@@ -264,12 +266,17 @@ to zero can still reference it.
 
 One background worker starts after 2–5 minutes and measures allocated blocks
 and unique inodes. It skips nested mounts and does not follow symlinks.
-Scans have a 45-second budget, subject to blocking filesystem calls. The
-baseline intervals are 20 minutes for active volumes and 8 hours for others.
-Timeouts delay the next attempt by 3 hours. Size measurements require a
-verified local path and a valid Docker creation time. The cache resets on
-restart. A failed inventory leaves the previous complete snapshot in the
-journal. A failed scan reports its status without a partial size.
+Set either scan interval to a positive Go duration such as `10m` or `1h30m`.
+The worker selects the interval from the latest inventory and counts it from
+the end of the last scan. New sizes appear in the next inventory snapshot.
+
+Scans have a 45-second budget, subject to blocking filesystem calls. After a
+timeout the worker uses a 3-hour retry interval. In all cases it waits at
+least 60 times the previous scan duration before rescanning the same volume.
+Size measurements require a verified local path and a valid Docker creation
+time. The cache resets on restart. A failed inventory leaves the previous
+complete snapshot in the journal. A failed scan reports its status without
+a partial size.
 
 ## Run
 
@@ -290,6 +297,8 @@ services:
       NODE_AGENT_STORAGE_ENABLED: "true"
       NODE_AGENT_STORAGE_HOST_ROOT: "/host/root"
       NODE_AGENT_STORAGE_INTERVAL: "2m"
+      NODE_AGENT_STORAGE_ACTIVE_SCAN_INTERVAL: "20m"
+      NODE_AGENT_STORAGE_INACTIVE_SCAN_INTERVAL: "8h"
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock:ro
       - /var/lib/swarm-deploy/node-agent:/data
