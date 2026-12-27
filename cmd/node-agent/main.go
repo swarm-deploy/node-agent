@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"net/http"
 	"os"
+	"strings"
 	"sync"
 	"time"
 
@@ -51,13 +52,9 @@ func main() {
 		os.Exit(1)
 	}
 
-	prometheus.MustRegister(metrics.NewVolumeUsageCollector(metricsNamespace, dockerClient))
-
-	metricsMux := http.NewServeMux()
-	metricsMux.Handle(metricsPath, promhttp.Handler())
 	metricsServer := &http.Server{
 		Addr:              metricsAddress,
-		Handler:           metricsMux,
+		Handler:           metricsHandler(),
 		ReadHeaderTimeout: readHeaderTimeout,
 	}
 
@@ -91,6 +88,7 @@ func main() {
 	journalEntrypoints, journalConnection, journalSpool, err := setupJournal(
 		cfg.Journal,
 		cfg.Metrics,
+		cfg.Storage,
 		dockerClient,
 	)
 	if err != nil {
@@ -120,13 +118,23 @@ func main() {
 	closeDockerClient(dockerClient)
 }
 
+func metricsHandler() http.Handler {
+	mux := http.NewServeMux()
+	mux.Handle(metricsPath, promhttp.Handler())
+	return mux
+}
+
 func setupJournal(
 	cfg config.Journal,
 	metricsCfg config.Metrics,
+	storageCfg config.Storage,
 	dockerClient *client.Client,
 ) ([]entrypoint.Entrypoint, *grpc.ClientConn, *journal.Spool, error) {
 	if cfg.Endpoint == "" {
 		return nil, nil, nil, nil
+	}
+	if storageCfg.Enabled && !strings.HasPrefix(dockerClient.DaemonHost(), "unix://") {
+		return nil, nil, nil, errors.New("storage collection requires a local Docker Unix socket")
 	}
 	infoCtx, cancel := context.WithTimeout(context.Background(), cfg.RequestTimeout)
 	dockerInfo, err := dockerClient.Info(infoCtx)
@@ -187,6 +195,11 @@ func setupJournal(
 			metricspb.NewMetricsIngestServiceClient(connection),
 		)
 		entries = append(entries, entrypoint.Entrypoint{Name: "resource-metrics", Run: resources.Run})
+	}
+	if storageCfg.Enabled {
+		storage := resourcemetrics.NewStorage(storageCfg, metricsCfg.ProcRoot, dockerInfo.Swarm.NodeID,
+			dockerClient, metricspb.NewStorageIngestServiceClient(connection), cfg.RequestTimeout)
+		entries = append(entries, entrypoint.Entrypoint{Name: "storage", Run: storage.Run})
 	}
 	return entries, connection, spool, nil
 }

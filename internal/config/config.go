@@ -2,6 +2,7 @@ package config
 
 import (
 	"fmt"
+	"path/filepath"
 	"time"
 
 	"github.com/caarlos0/env/v11"
@@ -11,6 +12,31 @@ type Config struct {
 	Cleaner Cleaner `envPrefix:"CLEANER_"`
 	Journal Journal `envPrefix:"JOURNAL_"`
 	Metrics Metrics `envPrefix:"METRICS_"`
+	Storage Storage `envPrefix:"STORAGE_"`
+}
+
+type Storage struct {
+	Enabled  bool          `env:"ENABLED" envDefault:"false"`
+	HostRoot string        `env:"HOST_ROOT" envDefault:"/host/root"`
+	Interval time.Duration `env:"INTERVAL" envDefault:"2m"`
+}
+
+func (s Storage) validate(endpoint, procRoot string) error {
+	if !s.Enabled {
+		return nil
+	}
+	const maxInterval = 5 * time.Minute
+	switch {
+	case endpoint == "":
+		return fmt.Errorf("NODE_AGENT_STORAGE_ENABLED requires NODE_AGENT_JOURNAL_ENDPOINT")
+	case s.Interval < time.Minute || s.Interval > maxInterval:
+		return fmt.Errorf("NODE_AGENT_STORAGE_INTERVAL must be between 1m and 5m")
+	case !filepath.IsAbs(s.HostRoot) || filepath.Clean(s.HostRoot) == "/" || filepath.Clean(s.HostRoot) != s.HostRoot:
+		return fmt.Errorf("NODE_AGENT_STORAGE_HOST_ROOT must be a clean absolute path below /")
+	case !filepath.IsAbs(procRoot):
+		return fmt.Errorf("NODE_AGENT_METRICS_PROC_ROOT must be absolute")
+	}
+	return nil
 }
 
 type Cleaner struct {
@@ -69,6 +95,9 @@ func Load() (Config, error) {
 		)
 	}
 	if err = cfg.Metrics.validate(cfg.Journal.Endpoint); err != nil {
+		return Config{}, err
+	}
+	if err = cfg.Storage.validate(cfg.Journal.Endpoint, cfg.Metrics.ProcRoot); err != nil {
 		return Config{}, err
 	}
 	if cfg.Journal.Endpoint == "" {
