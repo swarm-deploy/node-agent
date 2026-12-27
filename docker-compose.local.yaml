@@ -12,6 +12,8 @@ services:
       # NODE_AGENT_JOURNAL_ENDPOINT: "node-journal:9090"
       # NODE_AGENT_METRICS_PROC_ROOT: "/host/proc"
       # NODE_AGENT_STORAGE_HOST_ROOT: "/host/root"
+      # NODE_AGENT_STORAGE_ACTIVE_SCAN_INTERVAL: "20m"
+      # NODE_AGENT_STORAGE_INACTIVE_SCAN_INTERVAL: "8h"
     volumes:
       - ./:/app
       - /var/run/docker.sock:/var/run/docker.sock:ro

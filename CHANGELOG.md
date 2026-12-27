@@ -1,5 +1,11 @@
 # Release notes
 
+## Unreleased
+
+- Set `NODE_AGENT_STORAGE_ACTIVE_SCAN_INTERVAL` and
+  `NODE_AGENT_STORAGE_INACTIVE_SCAN_INTERVAL` independently to control volume
+  size scans. The defaults remain `20m` and `8h`.
+
 ## v0.3.0
 
 - Added optional Storage reporting to Node Journal for filesystem capacity,

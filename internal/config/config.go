@@ -19,6 +19,10 @@ type Storage struct {
 	Enabled  bool          `env:"ENABLED" envDefault:"false"`
 	HostRoot string        `env:"HOST_ROOT" envDefault:"/host/root"`
 	Interval time.Duration `env:"INTERVAL" envDefault:"2m"`
+	// ActiveScanInterval is the baseline between size scans of volumes used by running containers.
+	ActiveScanInterval time.Duration `env:"ACTIVE_SCAN_INTERVAL" envDefault:"20m"`
+	// InactiveScanInterval applies to unused volumes and those attached only to stopped containers.
+	InactiveScanInterval time.Duration `env:"INACTIVE_SCAN_INTERVAL" envDefault:"8h"`
 }
 
 func (s Storage) validate(endpoint, procRoot string) error {
@@ -31,6 +35,10 @@ func (s Storage) validate(endpoint, procRoot string) error {
 		return fmt.Errorf("NODE_AGENT_STORAGE_ENABLED requires NODE_AGENT_JOURNAL_ENDPOINT")
 	case s.Interval < time.Minute || s.Interval > maxInterval:
 		return fmt.Errorf("NODE_AGENT_STORAGE_INTERVAL must be between 1m and 5m")
+	case s.ActiveScanInterval <= 0:
+		return fmt.Errorf("NODE_AGENT_STORAGE_ACTIVE_SCAN_INTERVAL must be positive")
+	case s.InactiveScanInterval <= 0:
+		return fmt.Errorf("NODE_AGENT_STORAGE_INACTIVE_SCAN_INTERVAL must be positive")
 	case !filepath.IsAbs(s.HostRoot) || filepath.Clean(s.HostRoot) == "/" || filepath.Clean(s.HostRoot) != s.HostRoot:
 		return fmt.Errorf("NODE_AGENT_STORAGE_HOST_ROOT must be a clean absolute path below /")
 	case !filepath.IsAbs(procRoot):
