@@ -131,3 +131,31 @@ func TestMetricsRejectsEmptyRoots(t *testing.T) {
 		})
 	}
 }
+func TestStorageConfig(t *testing.T) {
+	cfg, err := Load()
+	if err != nil || cfg.Storage.Enabled || cfg.Storage.HostRoot != "/host/root" || cfg.Storage.Interval != 2*time.Minute {
+		t.Fatal(cfg.Storage, err)
+	}
+	t.Setenv("NODE_AGENT_STORAGE_ENABLED", "true")
+	if _, err = Load(); err == nil {
+		t.Fatal("storage without journal")
+	}
+	t.Setenv("NODE_AGENT_JOURNAL_ENDPOINT", "journal:9090")
+	cfg, err = Load()
+	if err != nil || cfg.Metrics.Enabled || !cfg.Storage.Enabled {
+		t.Fatal(cfg, err)
+	}
+	for _, value := range []string{"59s", "301s"} {
+		t.Setenv("NODE_AGENT_STORAGE_INTERVAL", value)
+		if _, err = Load(); err == nil {
+			t.Fatal(value)
+		}
+	}
+	t.Setenv("NODE_AGENT_STORAGE_INTERVAL", "5m")
+	for _, value := range []string{"/", "root", "/host/../root"} {
+		t.Setenv("NODE_AGENT_STORAGE_HOST_ROOT", value)
+		if _, err = Load(); err == nil {
+			t.Fatal(value)
+		}
+	}
+}

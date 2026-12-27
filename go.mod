@@ -10,7 +10,7 @@ require (
 	github.com/docker/docker v28.3.3+incompatible
 	github.com/google/uuid v1.6.0
 	github.com/prometheus/client_golang v1.23.2
-	github.com/swarm-deploy/node-journal/pkg/grpc-api v0.2.1
+	github.com/swarm-deploy/node-journal/pkg/grpc-api v0.2.3-0.20261227202046-1aae3a107c20
 	go.etcd.io/bbolt v1.5.0
 	golang.org/x/sys v0.45.0
 	google.golang.org/grpc v1.80.0

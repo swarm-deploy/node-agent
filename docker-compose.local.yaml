@@ -7,9 +7,16 @@ services:
     environment:
       DOCKER_HOST: "unix:///var/run/docker.sock"
       NODE_AGENT_CLEANER_INTERVAL: 15s
+      NODE_AGENT_STORAGE_ENABLED: "false"
+      # To enable Storage, set the journal endpoint and uncomment both host mounts.
+      # NODE_AGENT_JOURNAL_ENDPOINT: "node-journal:9090"
+      # NODE_AGENT_METRICS_PROC_ROOT: "/host/proc"
+      # NODE_AGENT_STORAGE_HOST_ROOT: "/host/root"
     volumes:
       - ./:/app
       - /var/run/docker.sock:/var/run/docker.sock:ro
+      # - /proc:/host/proc:ro
+      # - /:/host/root:ro,rslave
     ports:
       - "9090:9000"
     restart: unless-stopped

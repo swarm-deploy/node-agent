@@ -5,7 +5,7 @@ Node Agent for Docker Swarm nodes.
 ## Features
 
 - Clean unused containers and images on a schedule (configure with `NODE_AGENT_CLEANER_INTERVAL`, default `4h`; set to `0` to disable)
-- Collect volume usage metrics
+- Send filesystem capacity, named volume inventories and background size measurements to Node Journal
 - Send container resource usage and node headroom to Node Journal
 - Persist important Docker events locally and deliver them to Node Journal
 
@@ -225,6 +225,44 @@ a batch as invalid or its five-minute bucket has already closed, the agent logs 
 next batch. On shutdown the agent attempts one final push of the newest
 pending batch with a three-second deadline.
 
+## Storage
+
+Set `NODE_AGENT_STORAGE_ENABLED=true` to send two independent snapshots to
+Node Journal with the Storage ingest API. This requires `NODE_AGENT_JOURNAL_ENDPOINT`
+and a local Docker Unix socket on the same host as the observed paths. Storage
+can run independently of CPU and memory collection.
+
+| Environment variable | Default | Description |
+| --- | --- | --- |
+| `NODE_AGENT_STORAGE_ENABLED` | `false` | Enable filesystem and volume observations |
+| `NODE_AGENT_STORAGE_HOST_ROOT` | `/host/root` | Read-only bind mount of the host root |
+| `NODE_AGENT_STORAGE_INTERVAL` | `2m` | Snapshot interval from `1m` to `5m` |
+| `NODE_AGENT_METRICS_PROC_ROOT` | `/proc` | Host procfs containing `1/mountinfo` |
+
+Mount `/proc:/host/proc:ro` and `/:/host/root:ro,rslave` as shown below. The
+root bind must include the host filesystems and Docker's volume directory,
+including a custom data-root. Use a Linux host with `openat2` and recursive
+read-only bind support. Verify that the agent sees each observed mount as
+read-only. The host root bind exposes host data to the agent. Enable it only
+on trusted nodes. The agent checks the mount tables and leaves unverified
+volumes unbound and unscanned.
+
+The filesystem report covers ext2, ext3, ext4, XFS, Btrfs, ZFS and F2FS. It
+counts a device once, using the host's mount and superblock flags for read-only
+status. The volume inventory includes named local volumes without driver
+options and all their container destinations, including stopped containers.
+An unused volume has no container attachments on that node. A service scaled
+to zero can still reference it.
+
+One background worker starts after 2–5 minutes and measures allocated blocks
+and unique inodes. It skips nested mounts and does not follow symlinks.
+Scans have a 45-second budget, subject to blocking filesystem calls. The
+baseline intervals are 20 minutes for active volumes and 8 hours for others.
+Timeouts delay the next attempt by 3 hours. Size measurements require a
+verified local path and a valid Docker creation time. The cache resets on
+restart. A failed inventory leaves the previous complete snapshot in the
+journal. A failed scan reports its status without a partial size.
+
 ## Run
 
 Set `NODE_AGENT_VERSION` to an image tag that includes resource collection.
@@ -241,11 +279,15 @@ services:
       NODE_AGENT_METRICS_INTERVAL: "15s"
       NODE_AGENT_METRICS_CGROUP_ROOT: "/host/cgroup"
       NODE_AGENT_METRICS_PROC_ROOT: "/host/proc"
+      NODE_AGENT_STORAGE_ENABLED: "true"
+      NODE_AGENT_STORAGE_HOST_ROOT: "/host/root"
+      NODE_AGENT_STORAGE_INTERVAL: "2m"
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock:ro
       - /var/lib/swarm-deploy/node-agent:/data
       - /sys/fs/cgroup:/host/cgroup:ro
       - /proc:/host/proc:ro
+      - /:/host/root:ro,rslave
     restart: unless-stopped
     deploy:
       mode: global
